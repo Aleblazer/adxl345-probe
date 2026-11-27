@@ -81,12 +81,13 @@ class ADXL345Endstop:
         if self not in hmove.get_mcu_endstops():
             return
 
-        for stepper in self.get_steppers():
-            self.gcode.respond_info(stepper.get_name())
-            self.stepper_enable.motor_debug_enable(stepper.get_name(), True)
-        self.printer.lookup_object("toolhead").dwell(
-            self.adxl345probe.stepper_enable_dwell_time
-        )
+        # Enabling a motor jolts the gantry, which can trip the tap detector.
+        # Enable the motors first and let them settle before arming.
+        stepper_names = [s.get_name() for s in self.get_steppers()]
+        if self.stepper_enable.set_motors_enable(stepper_names, True):
+            self.printer.lookup_object("toolhead").dwell(
+                self.adxl345probe.stepper_enable_dwell_time
+            )
 
         self.adxl345probe.init_adxl(self.axis)
         if self.adxl345probe.log_homing_data:
