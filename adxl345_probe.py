@@ -133,9 +133,9 @@ class ADXL345ZProbe:
     def __init__(self, config, adxl345probe, mcu_probe):
         if not hasattr(probe, "DescendToEndstopHelper"):
             raise config.error(
-                "adxl345_probe: enable_probe needs Klipper from May 2026 or"
-                " newer (probe.DescendToEndstopHelper is missing). Update"
-                " Klipper or set enable_probe: False."
+                "adxl345_probe: enable_probe needs Klipper v0.14.0 or newer"
+                " (probe.DescendToEndstopHelper is missing). Update Klipper"
+                " or set enable_probe: False."
             )
         self.printer = config.get_printer()
         self.adxl345probe = adxl345probe
@@ -245,6 +245,11 @@ class ADXL345Probe:
             )
         self._saved_fan_speeds = {}
         self.stepper_enable = self.printer.load_object(config, "stepper_enable")
+        if not hasattr(self.stepper_enable, "set_motors_enable"):
+            raise config.error(
+                "adxl345_probe needs Klipper v0.14.0 or newer"
+                " (stepper_enable.set_motors_enable is missing)"
+            )
         # Tap-move state
         self.was_measuring = False
         self._in_multi_probe = False
