@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# Batch-mode regression tests for adxl345_probe.
+#
+# Runs a real Klipper klippy/ (copied to a temp dir, so the checkout is
+# never modified) in batch mode against two simulated MCUs, with the
+# ADXL345 replaced by a fake register file (see harness.py). No printer
+# or hardware is needed and nothing moves.
+#
+# usage: tests/run_tests.py [--klipper ~/klipper] [--python PY]
+#                           [--dict klipper.dict] [-k NAME] [-v]
+#
+# --python must have Klipper's requirements installed (pyserial, cffi,
+# greenlet, jinja2); on a Klipper host use ~/klippy-env/bin/python.
+# Without --dict, Klipper's host-simulator MCU is built once with gcc.
+import argparse, os, re, shutil, subprocess, sys, tempfile
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(TESTS_DIR)
+INSPECT_SECTION = "\n[adxl_probe_inspect]\n"
+
+XY_REGS = {
+    # tap_thresh_x 11000 / 612.9 = 17.9 -> 0x12, tap_dur_x 0.01 -> 16
+    "x": ("0x12", "0x10"),
+    # tap_thresh_y 13000 / 612.9 = 21.2 -> 0x15, tap_dur_y 0.02 -> 32
+    "y": ("0x15", "0x20"),
+    # tap_thresh_z 9000 / 612.9 = 14.7 -> 0x0f, tap_dur_z 0.015 -> 24
+    "z": ("0x0f", "0x18"),
+}
+
+
+class Case:
+    def __init__(self, name, cfg, gcode, checks, cfg_edit=None, env=None):
+        self.name = name
+        self.cfg = cfg
+        self.gcode = gcode
+        self.checks = checks
+        self.cfg_edit = cfg_edit
+        self.env = env or {}
+
+
+def check_clean(log):
+    for bad in ("Traceback", "Internal error", "Transition to shutdown",
+                "Config error"):
+        if bad in log:
+            return "unexpected %r in klippy.log" % (bad,)
+
+
+def expect(*needles):
+    def check(log):
+        for n in needles:
+            if n not in log:
+                return "missing %r" % (n,)
+    return check
+
+
+def expect_count(needle, count):
+    def check(log):
+        found = log.count(needle)
+        if found != count:
+            return "%r appears %d times, expected %d" % (needle, found, count)
+    return check
+
+
+def expect_armed(axis):
+    thresh, dur = XY_REGS[axis]
+
+    def check(log):
+        m = re.search(r"adxl345_probe: arming %s: .*\(THRESH_TAP=(0x..)\).*"
+                      r"\(DUR=(0x..)\)" % axis, log)
+        if m is None:
+            return "no arming line for %s" % (axis,)
+        if (m.group(1), m.group(2)) != (thresh, dur):
+            return "axis %s armed with THRESH_TAP=%s DUR=%s, expected %s %s" % (
+                axis, m.group(1), m.group(2), thresh, dur)
+    return check
+
+
+def expect_not(*needles):
+    def check(log):
+        for n in needles:
+            if n in log:
+                return "unexpected %r" % (n,)
+    return check
+
+
+PRINT_ACCEL = (
+    "[gcode_macro _PRINT_ACCEL]\n"
+    "gcode:\n"
+    "    {action_respond_info(\"ACCEL=%d\" % printer.toolhead.max_accel)}\n"
+)
+
+
+def add_option(option):
+    def edit(cfg):
+        return cfg.replace("[adxl345_probe]\n", "[adxl345_probe]\n%s\n" % option)
+    return edit
+
+
+def build_cases():
+    xy = "printer.cfg"
+    zp = "printer-zprobe.cfg"
+    return [
+        Case("xy_homing", xy, "ADXL_PROBE_INSPECT\nG28 X\nG28 Y\n", [
+            check_clean,
+            expect("INSPECT pin_steppers=stepper_x,stepper_y\n",
+                   "INSPECT probe_object=False",
+                   "INSPECT axis_x_steppers=stepper_x,stepper_y",
+                   "INSPECT axis_y_steppers=stepper_x,stepper_y"),
+            expect_count("TEST activate_gcode\n", 2),
+            expect_count("TEST deactivate_gcode\n", 2),
+            expect_count("adxl345_probe: arming x", 1),
+            expect_count("adxl345_probe: arming y", 1),
+            expect_armed("x"), expect_armed("y"),
+        ]),
+        Case("legacy_z_offset_ignored", xy, "G28 X\n", [check_clean],
+             cfg_edit=add_option("z_offset: 0")),
+        Case("homing_override_full_g28", xy, "G28\nG28\nG28\n", [
+            check_clean,
+            expect_count("adxl345_probe: arming x", 3),
+            expect_count("adxl345_probe: arming y", 3),
+            expect_count("TEST activate_gcode\n", 6),
+        ], cfg_edit=lambda c: c + HOMING_OVERRIDE),
+        Case("tap_latched_before_move", xy, "G28 X\n_PRINT_ACCEL\n", [
+            expect("ADXL345 tap triggered before move"),
+            expect_count("TEST activate_gcode\n", 1),
+            expect_count("TEST deactivate_gcode\n", 1),
+            expect("ACCEL=3000"),
+            expect_not("Transition to shutdown"),
+        ], cfg_edit=lambda c: c + PRINT_ACCEL,
+           env={"ADXL_FAKE_TAP_LATCHED": "1"}),
+        Case("homing_data_log", xy, "G28 X\n", [
+            check_clean,
+            expect("Writing homing data to /tmp/adxl_homing-x-"),
+        ], cfg_edit=add_option("log_homing_data: True")),
+        Case("z_probe", zp,
+             "ADXL_PROBE_INSPECT\nG28\nPROBE\nG1 Z5\nPROBE_ACCURACY SAMPLES=2\n", [
+                 check_clean,
+                 expect("INSPECT pin_steppers=stepper_x,stepper_y,stepper_z\n",
+                        "INSPECT probe_object=True",
+                        "probe accuracy results"),
+                 expect_armed("x"), expect_armed("y"), expect_armed("z"),
+                 # G28 Z (1) + PROBE samples=3 + PROBE_ACCURACY 2
+                 expect_count("adxl345_probe: arming z", 6),
+             ]),
+    ]
+
+
+HOMING_OVERRIDE = """
+[homing_override]
+axes: xyz
+set_position_z: 0
+gcode:
+    G90
+    G0 Z5 F600
+    G28 X
+    G91
+    G0 X10 F3000
+    G90
+    G28 Y
+    G91
+    G0 Y-10 F3000
+    G90
+    G0 X150 Y150 F6000
+    G28 Z
+"""
+
+
+def build_dict(klipper, workdir):
+    out = os.path.join(workdir, "simu-out") + "/"
+    kconfig = os.path.join(workdir, "simu.config")
+    shutil.copy(os.path.join(klipper, "test", "configs", "hostsimulator.config"),
+                kconfig)
+    args = ["make", "-C", klipper, "KCONFIG_CONFIG=" + kconfig, "OUT=" + out]
+    subprocess.check_call(args + ["olddefconfig"], stdout=subprocess.DEVNULL)
+    subprocess.check_call(args + ["-j4"], stdout=subprocess.DEVNULL)
+    return os.path.join(out, "klipper.dict")
+
+
+def run_case(case, python, klippy, dictfile, workdir, verbose):
+    cfg = open(os.path.join(TESTS_DIR, case.cfg)).read() + INSPECT_SECTION
+    if case.cfg_edit is not None:
+        cfg = case.cfg_edit(cfg)
+    base = os.path.join(workdir, case.name)
+    with open(base + ".cfg", "w") as f:
+        f.write(cfg)
+    with open(base + ".gcode", "w") as f:
+        f.write(case.gcode)
+    logfile = base + ".log"
+    env = dict(os.environ, **case.env)
+    args = [python, os.path.join(TESTS_DIR, "harness.py"), klippy,
+            base + ".cfg", "-i", base + ".gcode", "-o", base + ".serial",
+            "-d", dictfile, "-d", "nitehawk=" + dictfile, "-l", logfile]
+    res = subprocess.run(args, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
+    log = open(logfile).read() if os.path.exists(logfile) else ""
+    log += res.stdout.decode(errors="replace")
+    errors = [e for e in (c(log) for c in case.checks) if e]
+    if verbose or errors:
+        sys.stdout.write("---- %s log: %s\n" % (case.name, logfile))
+    for path in re.findall(r"Writing homing data to (\S+)", log):
+        if path.startswith("/tmp/adxl_homing-") and os.path.exists(path):
+            os.remove(path)
+    return errors
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--klipper", default=os.path.expanduser("~/klipper"))
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--dict", default=None)
+    ap.add_argument("-k", dest="only", default=None)
+    ap.add_argument("-v", dest="verbose", action="store_true")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the temp dir with configs and logs")
+    opts = ap.parse_args()
+    klipper = os.path.abspath(os.path.expanduser(opts.klipper))
+    workdir = tempfile.mkdtemp(prefix="adxl345_probe_tests-")
+    # Private copy of klippy/ with the plugin linked in
+    klippy = os.path.join(workdir, "klippy")
+    shutil.copytree(os.path.join(klipper, "klippy"), klippy, symlinks=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    extras = os.path.join(klippy, "extras")
+    for name in ("adxl345_probe.py", "adxl_probe_inspect.py"):
+        dst = os.path.join(extras, name)
+        if os.path.lexists(dst):
+            os.remove(dst)
+    os.symlink(os.path.join(REPO_DIR, "adxl345_probe.py"),
+               os.path.join(extras, "adxl345_probe.py"))
+    os.symlink(os.path.join(TESTS_DIR, "adxl_probe_inspect.py"),
+               os.path.join(extras, "adxl_probe_inspect.py"))
+    dictfile = opts.dict or build_dict(klipper, workdir)
+    failed = 0
+    cases = [c for c in build_cases() if not opts.only or opts.only in c.name]
+    for case in cases:
+        errors = run_case(case, opts.python, klippy, dictfile, workdir,
+                          opts.verbose)
+        status = "FAIL" if errors else "ok"
+        sys.stdout.write("%-28s %s\n" % (case.name, status))
+        for e in errors:
+            sys.stdout.write("    %s\n" % (e,))
+        failed += bool(errors)
+    if failed or opts.keep:
+        sys.stdout.write("logs kept in %s\n" % (workdir,))
+    else:
+        shutil.rmtree(workdir)
+    sys.stdout.write("%d/%d passed\n" % (len(cases) - failed, len(cases)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
