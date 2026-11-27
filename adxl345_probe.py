@@ -16,45 +16,72 @@ TAP_SCALE = 0.0625 * adxl345.FREEFALL_ACCEL  # 62.5mg/LSB * Earth gravity in mm/
 ADXL345_REST_TIME = 0.1
 
 
+# Per-axis endstop. Each homing rail gets its own instance, so Klipper's
+# HomingMove reports exactly which axis is homing. All instances forward
+# the MCU_endstop calls to the one shared probe pin. Only one axis homes
+# at a time, so sharing the pin's trsync is safe.
+#
+# This class deliberately has no get_position_endstop(): current Klipper
+# treats any endstop that has one as a "probe:z_virtual_endstop" and
+# would try to home the rail through the probe API.
 class ADXL345Endstop:
-    def __init__(self, adxl345probe, axis=None):
+    def __init__(self, adxl345probe, axis):
         self.adxl345probe = adxl345probe
         self.printer = adxl345probe.printer
         self.axis = axis
-        self.mcu_endstop = None
+        self.mcu_endstop = adxl345probe.mcu_endstop
+        self.steppers = []
         self.stepper_enable = self.printer.load_object(
             self.adxl345probe.config, "stepper_enable"
         )
         self.gcode = self.printer.lookup_object("gcode")
         self.aclient = None
+        self.printer.register_event_handler(
+            "homing:homing_move_begin", self.handle_homing_move_begin
+        )
+        self.printer.register_event_handler(
+            "homing:homing_move_end", self.handle_homing_move_end
+        )
 
     def setup_pin(self, pin_type, pin_params):
         # Validate pin
         ppins = self.printer.lookup_object("pins")
         if pin_type != "endstop" or pin_params["pin"] != "virtual_endstop":
-            raise ppins.error("probe virtual endstop only useful as endstop")
+            raise ppins.error("adxl_probe virtual endstop only useful as endstop")
         if pin_params["invert"] or pin_params["pullup"]:
-            raise ppins.error("Can not pullup/invert tmc virtual pin")
-        # Setup for sensorless homing
-        self.printer.register_event_handler(
-            "homing:homing_move_begin",
-            lambda hmove: self.handle_homing_move_begin(hmove, self.axis),
-        )
-        self.printer.register_event_handler(
-            "homing:homing_move_end",
-            lambda hmove: self.handle_homing_move_end(hmove, self.axis),
-        )
-        self.mcu_endstop = self.adxl345probe.mcu_endstop
-        return self.mcu_endstop
+            raise ppins.error("Can not pullup/invert adxl_probe virtual endstop")
+        return self
+
+    # MCU_endstop interface, forwarded to the shared probe pin
+    def get_mcu(self):
+        return self.mcu_endstop.get_mcu()
 
     def add_stepper(self, stepper):
-        self.adxl345probe.add_stepper(stepper, self.axis)
+        if stepper not in self.steppers:
+            self.steppers.append(stepper)
+        self.mcu_endstop.add_stepper(stepper)
 
-    def handle_homing_move_begin(self, hmove, axis=None):
-        if self.mcu_endstop not in hmove.get_mcu_endstops() or axis != self.axis:
+    def get_steppers(self):
+        return list(self.steppers)
+
+    def home_start(self, print_time, sample_time, sample_count, rest_time,
+                   triggered=True):
+        return self.mcu_endstop.home_start(
+            print_time, sample_time, sample_count, rest_time,
+            triggered=triggered
+        )
+
+    def home_wait(self, home_end_time):
+        return self.mcu_endstop.home_wait(home_end_time)
+
+    def query_endstop(self, print_time):
+        return self.mcu_endstop.query_endstop(print_time)
+
+    def handle_homing_move_begin(self, hmove):
+        if self not in hmove.get_mcu_endstops():
             return
 
-        for stepper in self.adxl345probe.get_steppers(self.axis):
+        for stepper in self.get_steppers():
             self.gcode.respond_info(stepper.get_name())
             self.stepper_enable.motor_debug_enable(stepper.get_name(), True)
         self.printer.lookup_object("toolhead").dwell(
@@ -67,8 +94,8 @@ class ADXL345Endstop:
 
         self.adxl345probe.probe_prepare(hmove, axis=self.axis)
 
-    def handle_homing_move_end(self, hmove, axis=None):
-        if self.mcu_endstop not in hmove.get_mcu_endstops() or axis != self.axis:
+    def handle_homing_move_end(self, hmove):
+        if self not in hmove.get_mcu_endstops():
             return
 
         if self.adxl345probe.log_homing_data:
@@ -136,7 +163,6 @@ class ADXL345Probe:
         )
         # Add wrapper methods for endstops
         self.get_mcu = self.mcu_endstop.get_mcu
-        self.steppers = {}
         self.home_start = self.mcu_endstop.home_start
         self.home_wait = self.mcu_endstop.home_wait
         self.query_endstop = self.mcu_endstop.query_endstop
@@ -286,17 +312,10 @@ class ADXL345Probe:
             self.control_fans(disable=False)
         # self.init_adxl()
 
-    def add_stepper(self, stepper, axis=None):
-        if axis is not None:
-            if axis in self.steppers:
-                self.steppers[axis].append(stepper)
-            else:
-                self.steppers[axis] = [stepper]
+    def add_stepper(self, stepper):
         self.mcu_endstop.add_stepper(stepper)
 
-    def get_steppers(self, axis=None):
-        if axis is not None:
-            return self.steppers[axis]
+    def get_steppers(self):
         return self.mcu_endstop.get_steppers()
 
     cmd_SET_ACCEL_PROBE_help = "Configure ADXL345 parameters related to probing"
