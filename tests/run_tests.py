@@ -147,6 +147,18 @@ def build_cases():
                         "adxl345_probe Y: tap_thresh=13000 tap_dur=0.0200",
                         "STATUS x=20000 y=13000"),
              ], cfg_edit=lambda c: c + PRINT_STATUS),
+        Case("tap_test_quiet", xy, "ADXL_TAP_TEST AXIS=Y DURATION=1\n", [
+            check_clean,
+            expect("ADXL_TAP_TEST Y: tap_thresh=13000 (THRESH_TAP=0x15)",
+                   "ADXL_TAP_TEST Y: 0 tap(s)", "No taps"),
+        ]),
+        # Batch mode reads the pin as idle, so latched taps look like a
+        # wiring fault, which exercises the diagnostic
+        Case("tap_test_pin_missed", xy, "ADXL_TAP_TEST AXIS=X DURATION=1\n", [
+            check_clean,
+            expect("tap 1: probe_pin did NOT trigger",
+                   "check that probe_pin is the MCU pin wired"),
+        ], env={"ADXL_FAKE_TAP_LATCHED": "1"}),
         Case("per_axis_gcode", xy, "G28 X\nG28 Y\n", [
             check_clean,
             expect_count("TEST activate_x\n", 1),

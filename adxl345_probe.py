@@ -261,6 +261,10 @@ class ADXL345Probe:
             self.cmd_SET_ACCEL_PROBE,
             desc=self.cmd_SET_ACCEL_PROBE_help,
         )
+        self.gcode.register_command(
+            "ADXL_TAP_TEST", self.cmd_ADXL_TAP_TEST,
+            desc=self.cmd_ADXL_TAP_TEST_help,
+        )
         self.endstops = {}
         if self.enable_x_homing:
             self.endstops["x"] = ADXL345Endstop(self, "x", config)
@@ -446,6 +450,78 @@ class ADXL345Probe:
             "/tmp", "adxl_homing-%s-%s.csv" % (axis, now.strftime("%Y%m%d_%H%M%S"))
         )
 
+    def _lookup_axis(self, gcmd, axis):
+        axis = axis.strip().lower()
+        if axis not in self.endstops:
+            enabled = ", ".join(a.upper() for a in sorted(self.endstops))
+            raise gcmd.error(
+                "%s: AXIS=%s is not enabled (enabled: %s)"
+                % (gcmd.get_command(), axis.upper(), enabled or "none")
+            )
+        return self.endstops[axis]
+
+    cmd_ADXL_TAP_TEST_help = (
+        "Arm tap detection for an axis without moving and report taps"
+        " AXIS=X|Y|Z [DURATION=10]"
+    )
+
+    def cmd_ADXL_TAP_TEST(self, gcmd):
+        endstop = self._lookup_axis(gcmd, gcmd.get("AXIS"))
+        duration = gcmd.get_float("DURATION", 10.0, minval=1.0, maxval=120.0)
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        chip = self.adxl345
+        reactor = self.printer.get_reactor()
+        pin_mcu = self.mcu_endstop.get_mcu()
+        was_measuring = bool(
+            chip.read_reg(adxl345.REG_POWER_CTL) & POWER_CTL_MEASURE
+        )
+        thresh_reg, dur_reg = self._program_tap(endstop.tap_thresh, endstop.tap_dur)
+        chip.read_reg(REG_INT_SOURCE)
+        chip.set_reg(REG_INT_ENABLE, INT_SINGLE_TAP)
+        if not was_measuring:
+            chip.set_reg(adxl345.REG_POWER_CTL, POWER_CTL_MEASURE)
+        gcmd.respond_info(
+            "ADXL_TAP_TEST %s: tap_thresh=%.0f (THRESH_TAP=0x%02x)"
+            " tap_dur=%.4f (DUR=0x%02x). Listening for %.0fs; nothing will"
+            " move. Tap the toolhead along %s."
+            % (endstop.axis.upper(), endstop.tap_thresh, thresh_reg,
+               endstop.tap_dur, dur_reg, duration, endstop.axis.upper())
+        )
+        taps = pin_hits = 0
+        try:
+            end_time = reactor.monotonic() + duration
+            while not self.printer.is_shutdown():
+                now = reactor.monotonic()
+                if now >= end_time:
+                    break
+                # The INT pin stays asserted until INT_SOURCE is read, so
+                # sample the pin first, then read (and clear) the source
+                pin = self.mcu_endstop.query_endstop(
+                    pin_mcu.estimated_print_time(now)
+                )
+                if chip.read_reg(REG_INT_SOURCE) & INT_SINGLE_TAP:
+                    taps += 1
+                    pin_hits += 1 if pin else 0
+                    gcmd.respond_info(
+                        "tap %d: probe_pin %s"
+                        % (taps, "triggered" if pin else "did NOT trigger")
+                    )
+                reactor.pause(now + 0.05)
+        finally:
+            chip.set_reg(REG_INT_ENABLE, 0x00)
+            if not was_measuring:
+                chip.set_reg(adxl345.REG_POWER_CTL, 0x00)
+        msg = "ADXL_TAP_TEST %s: %d tap(s), probe_pin triggered on %d" % (
+            endstop.axis.upper(), taps, pin_hits)
+        if taps and pin_hits < taps:
+            msg += (". The chip saw taps the probe pin missed: check that"
+                    " probe_pin is the MCU pin wired to the int_pin you set.")
+        elif not taps:
+            msg += (". No taps: tap harder, or lower the threshold with"
+                    " SET_ACCEL_PROBE AXIS=%s TAP_THRESH=..." % endstop.axis.upper())
+        gcmd.respond_info(msg)
+
     def get_status(self, eventtime):
         status = {"tap_thresh": self.tap_thresh, "tap_dur": self.tap_dur}
         for axis, endstop in self.endstops.items():
@@ -463,14 +539,7 @@ class ADXL345Probe:
         if axis is None:
             targets = [self.endstops[a] for a in sorted(self.endstops)]
         else:
-            axis = axis.strip().lower()
-            if axis not in self.endstops:
-                enabled = ", ".join(a.upper() for a in sorted(self.endstops))
-                raise gcmd.error(
-                    "SET_ACCEL_PROBE: AXIS=%s is not enabled (enabled: %s)"
-                    % (axis.upper(), enabled or "none")
-                )
-            targets = [self.endstops[axis]]
+            targets = [self._lookup_axis(gcmd, axis)]
         tap_thresh = gcmd.get_float(
             "TAP_THRESH", None, minval=TAP_SCALE, maxval=MAX_TAP_THRESH
         )
