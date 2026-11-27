@@ -84,6 +84,16 @@ managed_services: klipper
 `is_system_service: False` matters. Without it, Moonraker looks for an
 `adxl345_probe` systemd service and shows a warning.
 
+### After updating the code
+
+New plugin code only loads when the Klipper *service* restarts:
+`sudo systemctl restart klipper`, or Mainsail's service restart for
+Klipper. The `RESTART` and `FIRMWARE_RESTART` commands re-read
+`printer.cfg` but keep the already-loaded Python module, so after a
+`git pull` they keep running the old code. Moonraker's update manager
+restarts the service for you (`managed_services: klipper`). For config
+changes alone, `RESTART` is enough.
+
 ## Wiring
 
 The ADXL345's INT1 or INT2 pin must be wired to an MCU pin. On a toolboard

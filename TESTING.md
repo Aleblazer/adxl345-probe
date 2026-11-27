@@ -29,6 +29,9 @@ Throughout:
    cd ~/adxl345-probe && ./install.sh
    ```
 
+   After any later `git pull`, restart the service with `sudo systemctl
+   restart klipper`. `RESTART`/`FIRMWARE_RESTART` keep running the old
+   plugin code.
 2. Klipper reaches `ready`, and `~/printer_data/logs/klippy.log` has no
    traceback after the last `Start printer`.
 3. `ls -l ~/klipper/klippy/extras/adxl345_probe.py` shows a link to

@@ -158,7 +158,8 @@ printer_busy() {
 
 restart_klipper() {
     if [ "${RESTART}" -eq 0 ]; then
-        info "not restarting Klipper (--no-restart)"
+        info "not restarting Klipper (--no-restart). Restart the ${SERVICE} service before use:"
+        info "RESTART and FIRMWARE_RESTART don't reload the plugin's Python code."
         return
     fi
     if ! command -v systemctl >/dev/null \
@@ -168,7 +169,8 @@ restart_klipper() {
         return
     fi
     if printer_busy; then
-        warn "a print is in progress; not restarting. Run FIRMWARE_RESTART when it ends."
+        warn "a print is in progress; not restarting. When it ends, run: sudo systemctl restart ${SERVICE}"
+        warn "(RESTART and FIRMWARE_RESTART don't reload the plugin's Python code)"
         return
     fi
     info "restarting ${SERVICE}"
