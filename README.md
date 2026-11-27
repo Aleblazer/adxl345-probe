@@ -1,115 +1,299 @@
-# This is a fork of the ADXL-Probe by jniebuhr to allow x and y homing with it, full credits go to the original project and the original license still applies
+# ADXL345 Probe: tap-detection X/Y homing for current Klipper
 
-# ADXL345 Probe
-[![](https://dcbadge.vercel.app/api/server/APw7rgPGPf)](https://delta2.eu/discord)
+This is a fork of [LynxCrew/adxl345-probe](https://github.com/LynxCrew/adxl345-probe),
+which added X/Y homing to the original
+[ADXL345 Probe by jniebuhr](https://github.com/jniebuhr/adxl345-probe). Full
+credit goes to both projects, and the original license still applies.
+
 [![CC BY-NC-SA 4.0][cc-by-nc-sa-shield]][cc-by-nc-sa]
 
-**!!! This project is in a BETA state, use at your own risk !!!**
+**This project is in a beta state. Use it at your own risk.** A wrong
+threshold or a broken trigger path drives the gantry into the frame at full
+motor current. Follow [TESTING.md](TESTING.md) before relying on it.
 
-The ADXL345 has an interesting feature called tap detection. With the appropriate tuning, this can be used to implement a nozzle probe on 3D printers.
-This project aims to support nozzle probing through tap detection for printers using Klipper.
+The ADXL345 has a tap-detection feature. With the right tuning, the bump of
+the toolhead reaching the end of an axis is a "tap", and the chip's
+interrupt pin can act as a Klipper endstop. That gives sensorless X/Y
+homing that doesn't depend on TMC StallGuard. Optionally, the same chip can
+work as a nozzle-contact Z probe.
 
-You can watch this thing in action here:
-[https://www.youtube.com/shorts/_qd0kMkrVZw](https://www.youtube.com/shorts/_qd0kMkrVZw)
+## Why this fork
 
-Results you can expect for a properly tuned system (This was on a Voron Trident):
+The LynxCrew plugin no longer works on current Klipper. Its last
+single-file version (`8b5cbf5`) fails `G28 X` with `KeyError: 'x'`, and
+master is an unfinished refactor that doesn't load. This fork starts from
+`8b5cbf5` and fixes it for Klipper v0.14.0 and newer. See
+[CHANGELOG.md](CHANGELOG.md) for each fix. In short:
 
-```
-probe accuracy results: maximum 0.007500, minimum 0.000937, range 0.006563, average 0.004031, median 0.004219, standard deviation 0.001841
-```
+- Each axis has its own endstop object, so only the axis being homed reacts,
+  with its own `tap_thresh_*` and `tap_dur_*`.
+- `enable_probe: False` is a clean X/Y-only setup. No Z steppers are put on
+  the trigger pin and `z_offset` isn't required, so it runs alongside an
+  eddy-current Z probe (Cartographer, Beacon, BTT Eddy and others).
+- Z probing (`enable_probe: True`) uses Klipper's current probe API.
+- `SET_ACCEL_PROBE AXIS=X|Y|Z` tunes a single axis live.
+- `ADXL_TAP_TEST` checks the wiring and thresholds without moving anything.
+- The installer fails loudly when something goes wrong, keeps Klipper's git
+  status clean for Moonraker, and won't restart Klipper during a print.
+- A batch-mode test suite runs the plugin against a real Klipper checkout,
+  with no printer attached.
 
-I also measured the force on the bed using a standard kitchen scale, this was approximately 200g. A CAN bus board was used, so a direct connection might result in a quicker stop (See Multi MCU homing in the Klipper docs for more information on this).
+Tested against Klipper `7558e8c2` (v0.14.0-1) and Moonraker v0.11.0.
 
 ## Installation
 
 ```bash
-cd $HOME
-git clone https://github.com/LynxCrew/adxl345-probe
+cd ~
+git clone https://github.com/Aleblazer/adxl345-probe.git
 cd adxl345-probe
-./scripts/install.sh
+git checkout klipper-mainline
+./install.sh
 ```
 
-## Physical setup
+The installer:
 
-This code requires the ADXL int1 or int2 pins to be wired to one of your boards (preferrably the one that controls Z motion).
-For a ADXL345 breakout board, simply run a wire. If you're using a CAN toolboard, the following boards are supported as they have wired the pins:
+1. links `adxl345_probe.py` into `~/klipper/klippy/extras/`,
+2. removes leftover links from LynxCrew's master installer,
+3. adds the link to Klipper's `.git/info/exclude`, so Moonraker doesn't flag
+   Klipper as dirty,
+4. restarts Klipper, unless Moonraker reports a print in progress.
 
-## Supported Boards
+Options: `-k DIR` (Klipper checkout), `-s NAME` (service name, for
+multi-instance hosts), `--no-restart`, and `--uninstall`.
 
-| Board  | Supported | int_pin | probe_pin | Link |
-| ------ | :-------: | ------- | --------- | ---- |
-| Mellow Fly SB2040 (v1/v2) | ✓ | int1 | gpio21 | https://aliexpress.com/item/1005004675264551.html |
-| Mellow Fly SHT36 v2 | ✓ | int1 | PA10 | https://aliexpress.com/item/1005004675264551.html |
-| Huvud | ✓ | ? | ? | |
-| NiteHawk | ✓ | int1 | gpio21 |
-| EBB36 | with soldering | int1/int2 | choose | |
+### Moonraker updates
+
+Add this to `moonraker.conf` (the installer prints it too):
+
+```ini
+[update_manager adxl345_probe]
+type: git_repo
+path: ~/adxl345-probe
+origin: https://github.com/Aleblazer/adxl345-probe.git
+primary_branch: klipper-mainline
+is_system_service: False
+managed_services: klipper
+```
+
+`is_system_service: False` matters. Without it, Moonraker looks for an
+`adxl345_probe` systemd service and shows a warning.
+
+## Wiring
+
+The ADXL345's INT1 or INT2 pin must be wired to an MCU pin. On a toolboard
+the manufacturer usually does this for you:
+
+| Board | int_pin | probe_pin |
+| --- | --- | --- |
+| LDO Nitehawk36 (V1.2) | int1 | gpio21 |
+| Mellow Fly SB2040 (v1/v2) | int1 | gpio21 |
+| Mellow Fly SHT36 v2 | int1 | PA10 |
+| BTT EBB36 | int1/int2 | needs soldering |
+
+`probe_pin` is the MCU pin and `int_pin` is the ADXL pin it is connected
+to. If they don't match, the chip detects taps but the endstop never
+triggers. `ADXL_TAP_TEST` catches this before anything moves.
+
+The trigger pin can be on a different MCU from the X/Y steppers, for
+example on a USB or CAN toolboard while the motors are on the mainboard.
+Klipper handles this with multi-MCU homing, at the cost of a few
+milliseconds of extra stopping latency.
 
 ## Configuration
 
-This configuration must be **below** your adxl345 section.
+`[adxl345_probe]` needs an `[adxl345]` section, which can come before or
+after it.
 
-```
+```ini
 [adxl345_probe]
-probe_pin: <pin for either int1 or int2>
-int_pin: int1 # select either int1 or int2, depending on your choice of wiring
-tap_thresh: 12000 # this needs to be tuned
-tap_thresh_x: 12000 # tap threshold for x homing, defaults to tap_thresh
-tap_thresh_y: 12000 # tap threshold for y homing, defaults to tap_thresh
-tap_thresh_z: 12000 # tap threshold for probing, defaults to tap_thresh
-tap_dur: 0.01 # this needs to be tuned
-tap_dur_x: 0.01 # tap duration for x homing, defaults to tap_dur
-tap_dur_y: 0.01 # tap duration for y homing, defaults to tap_dur
-tap_dur_z: 0.01 # tap duration for probing, defaults to tap_dur
-speed: 20 # this needs to be tuned
+probe_pin: nitehawk:gpio21
+#   MCU pin wired to the ADXL345 interrupt pin. Required.
+int_pin: int1
+#   Which ADXL345 pin that is: int1 or int2. Prefix with ! to make the
+#   interrupt active-low. Required.
+#chip: adxl345
+#   The accelerometer section to use.
+#enable_x_homing: False
+#enable_y_homing: False
+#   Register adxl_probe_x:virtual_endstop / adxl_probe_y:virtual_endstop.
+#enable_probe: True
+#   Register as the printer's Z probe (probe:z_virtual_endstop, PROBE,
+#   bed meshing, ...). Set to False when another probe owns Z.
+#tap_thresh: 5000
+#   Default tap threshold in mm/s^2, 612.9 to 100000. Converted to the
+#   chip's 62.5 mg steps.
+#tap_dur: 0.01
+#   Default tap duration in seconds, up to 0.1. A tap must stay above
+#   the threshold for less than this.
+#tap_thresh_x:
+#tap_thresh_y:
+#tap_thresh_z:
+#tap_dur_x:
+#tap_dur_y:
+#tap_dur_z:
+#   Per-axis values. They default to tap_thresh / tap_dur.
+#activate_gcode:
+#deactivate_gcode:
+#   G-code run once before and once after every homing or probing move,
+#   e.g. to lower acceleration or motor current while homing.
+#activate_gcode_x:
+#deactivate_gcode_x:
+#   (and _y, _z) Per-axis overrides of the two templates above.
+#stepper_enable_dwell_time: 0.1
+#   Seconds to wait after enabling the motors before arming, so the jolt
+#   of enabling them isn't detected as a tap. Only used when a motor was
+#   actually off.
+#disable_fans:
+#   Comma-separated [heater_fan]/[controller_fan] names to stop during
+#   homing and probing, e.g. "heater_fan hotend_fan". They react within
+#   about a second.
+#log_homing_data: False
+#   Write the accelerometer data of each homing move to
+#   /tmp/adxl_homing-<axis>-<time>.csv.
+#debug: False
+#   Echo the values written to the chip on every move to the console.
+#   They are always written to klippy.log.
+```
+
+These options apply only with `enable_probe: True`. They are Klipper's
+standard probe options:
+
+```ini
 z_offset: 0
-# Adjust this to your liking
-samples: 3
-sample_retract_dist: 3.0
-samples_result: median
-samples_tolerance: 0.01
-samples_tolerance_retries: 20
-enable_x_homing: False
-#   Define whether the adxl probe should be used to home x
-enable_y_homing: False
-#   Define whether the adxl probe should be used to home y
-enable_probe: True
-#   Define whether the adxl_probe should register as a probe
-log_homing_data: False
-#   Log accelerometer data to a file
-stepper_enable_dwell_time:
-#   Time to dwell after enabling the steppers before homing
+#   Required for Z probing.
+#speed: 5
+#lift_speed:
+#samples: 1
+#sample_retract_dist: 2
+#samples_result: average
+#samples_tolerance: 0.1
+#samples_tolerance_retries: 0
+#x_offset: 0
+#y_offset: 0
 ```
 
-If you want to use the probe as endstops as well:
+### Stepper sections
 
-```
-[stepper_z]
-... your remaining config ...
-endstop_pin: probe:z_virtual_endstop
-```
-
-```
+```ini
 [stepper_x]
-... your remaining config ...
 endstop_pin: adxl_probe_x:virtual_endstop
-```
+position_endstop: 0        # still required for X and Y
+homing_retract_dist: 0     # one tap per G28 (see below)
 
-```
 [stepper_y]
-... your remaining config ...
 endstop_pin: adxl_probe_y:virtual_endstop
+position_endstop: 300
+homing_retract_dist: 0
 ```
 
-Make sure to remove `position_endstop` in this case.
+Unlike the old README said, X and Y still need `position_endstop`. Only
+`probe:z_virtual_endstop` takes its position from the probe.
 
-## Tuning guide
+With `homing_retract_dist` above 0, Klipper homes twice: one move at
+`homing_speed`, then a second at `second_homing_speed`. Each move is a
+separate tap, so both speeds must trigger reliably. Start with 0.
 
-In progress...
+## Example: Nitehawk36 V1.2, CoreXY, Cartographer for Z
+
+This is the setup the fork was made for: a ZeroG Mercury 1.1 (CoreXY), an
+LDO Nitehawk36 V1.2 USB toolboard with its onboard ADXL345 (software SPI,
+INT1 wired to gpio21), and a Cartographer V3 as the Z probe.
+
+```ini
+[adxl345]
+cs_pin: nitehawk:gpio27
+spi_software_sclk_pin: nitehawk:gpio18
+spi_software_mosi_pin: nitehawk:gpio20
+spi_software_miso_pin: nitehawk:gpio19
+
+[adxl345_probe]
+probe_pin: nitehawk:gpio21
+int_pin: int1
+enable_probe: False          # the Cartographer owns Z
+enable_x_homing: True
+enable_y_homing: True
+tap_thresh_x: 12000          # tune per axis, see TESTING.md
+tap_thresh_y: 12000
+tap_dur: 0.01
+activate_gcode: _ADXL_HOME_START
+deactivate_gcode: _ADXL_HOME_END
+
+[gcode_macro _ADXL_HOME_START]
+gcode:
+    SET_VELOCITY_LIMIT ACCEL=1500
+
+[gcode_macro _ADXL_HOME_END]
+gcode:
+    SET_VELOCITY_LIMIT ACCEL={printer.configfile.settings.printer.max_accel}
+
+[stepper_x]
+endstop_pin: adxl_probe_x:virtual_endstop
+homing_retract_dist: 0
+# position_endstop, position_max, homing_speed as for your machine
+
+[stepper_y]
+endstop_pin: adxl_probe_y:virtual_endstop
+homing_retract_dist: 0
+
+[stepper_z]
+endstop_pin: probe:z_virtual_endstop   # provided by [cartographer]
+```
+
+On a Nitehawk36 INT2 isn't connected, so `int_pin` must be `int1`. Back off
+after each axis in your `[homing_override]` (for example 10 mm away from the
+end stop) so the next axis doesn't start against the frame.
+
+## Commands
+
+`SET_ACCEL_PROBE [AXIS=X|Y|Z] [TAP_THRESH=<mm/s^2>] [TAP_DUR=<s>]` changes
+the tap settings live, without a restart. With `AXIS`, it changes that axis
+only. Without `AXIS`, it changes every enabled axis and the defaults. With
+no values, it prints the current settings. Changes take effect from the
+next homing or probing move and are lost on restart, so copy them into
+`printer.cfg`.
+
+`ADXL_TAP_TEST AXIS=X|Y|Z [DURATION=10]` arms tap detection with that
+axis's settings and reports each tap for `DURATION` seconds. Nothing moves.
+Tap the toolhead by hand to check the threshold, and to confirm that the
+probe pin sees what the chip detects.
+
+`printer["adxl345_probe"]` reports `tap_thresh` and `tap_dur`, plus
+`x`/`y`/`z` sub-objects for the enabled axes, e.g.
+`printer.adxl345_probe.x.tap_thresh`.
+
+## Troubleshooting
+
+| Message | Meaning |
+| --- | --- |
+| `ADXL345 tap triggered before move, it may be set too sensitive.` | The chip kept reporting taps while armed and still. Raise that axis's threshold. Nothing moved, and `deactivate_gcode` has run. |
+| `No trigger on stepper_x after full movement` | The tap wasn't detected and the axis hit the end of travel. Lower the threshold, or raise `tap_dur`. |
+| `ADXL345 tap triggered after move` | Taps kept arriving after the move ended. Usually ringing from a hard hit, so lower `homing_speed`. |
+| `invalid ADXL345 id` at startup | SPI wiring or `[adxl345]` pins are wrong. |
+| `adxl345_probe needs Klipper v0.14.0 or newer` | Update Klipper. |
+
+The values written on every move are in `klippy.log`. Search for
+`adxl345_probe: arming`.
+
+## Development
+
+The tests run the plugin inside a real Klipper `klippy/` in batch mode,
+against two simulated MCUs and a fake ADXL345 register file. They need
+Klipper's Python requirements and `gcc` (to build the host-simulator MCU
+dictionary once):
+
+```bash
+~/klippy-env/bin/python tests/run_tests.py --klipper ~/klipper --python ~/klippy-env/bin/python
+```
+
+The runner works on a temporary copy of `klippy/`, so the Klipper checkout
+isn't modified.
 
 ## License
 
 This work is licensed under a
 [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License][cc-by-nc-sa].
+That suits a personal printer. Check the NonCommercial terms before using
+it on machines used for commercial work.
 
 [![CC BY-NC-SA 4.0][cc-by-nc-sa-image]][cc-by-nc-sa]
 

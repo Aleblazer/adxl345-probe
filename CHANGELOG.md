@@ -1,0 +1,61 @@
+# Changelog
+
+## klipper-mainline (2026-11-27)
+
+Forked from LynxCrew/adxl345-probe at `8b5cbf5`, the last single-file
+version with X/Y homing. Upstream master (`de4774a`) is an unfinished
+refactor that fails to load, so it was not used.
+
+Tested in batch mode (`tests/run_tests.py`) against Klipper `7558e8c2`
+(v0.14.0-1, 2026-11-24). Moonraker `update_manager` options were checked
+against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
+
+**Not yet verified on hardware.** Follow TESTING.md.
+
+### Fixed
+
+- `G28 X` / `G28 Y` failed with `KeyError: 'x'`. `setup_pin()` returned the
+  shared pin, so the per-axis stepper lists stayed empty.
+- Both the X and Y handlers ran on every X/Y homing move. The last one
+  registered set the threshold, and activate/deactivate gcode ran twice.
+- `AttributeError: motor_debug_enable`. Klipper removed that method in
+  Sept 2025; the plugin now uses `set_motors_enable()`.
+- With `enable_probe: False`, Z steppers were still put on the trigger pin
+  and `z_offset` was still required. An existing `z_offset` is now
+  accepted and ignored.
+- `enable_probe: True` didn't work with Klipper's reworked probe code. It
+  is now built on `DescendToEndstopHelper`, `SampleAveragingHelper` and
+  `HomingViaProbeHelper`, and is flagged as a nozzle probe.
+- The chip was programmed twice per move and always powered down
+  afterwards, even if a measurement had been running before.
+- The tap output data rate was never set. It depended on whether
+  `SHAPER_CALIBRATE` or `ACCELEROMETER_QUERY` had run since power-up.
+- With `log_homing_data`, starting the logger wiped the INT_INVERT bit
+  (`int_pin: !int1`).
+- If arming failed ("tap triggered before move"), `deactivate_gcode` never
+  ran, so reduced acceleration stayed in effect.
+- `SET_ACCEL_PROBE` never affected X or Y homing.
+- `disable_fans` with an unsupported object failed halfway through a
+  homing move.
+- The installer reported failure but exited 0, left the link untracked in
+  Klipper's git repo (Moonraker "untracked source files"), and restarted
+  Klipper even during a print.
+- The README used chip and option names the code didn't have
+  (`accelerometer_endstop_x`), and wrongly said to remove
+  `position_endstop` from X/Y.
+
+### Added
+
+- `SET_ACCEL_PROBE AXIS=X|Y|Z` for live per-axis tuning.
+- `printer["adxl345_probe"]` status, with per-axis values.
+- `ADXL_TAP_TEST AXIS=...`: checks the wiring and thresholds with no motion.
+- `activate_gcode_<axis>` / `deactivate_gcode_<axis>` overrides.
+- A `debug` option, and a `klippy.log` line for every arm showing the
+  register values written.
+- Clear startup errors for a missing `[adxl345]` section, a wrong chip ID,
+  bad `disable_fans` entries, and Klipper older than v0.14.0.
+- `install.sh` with `--uninstall`, `--no-restart`, `-k` and `-s`, plus a
+  Moonraker `update_manager` snippet.
+- `scripts/homing_log_peaks.py`, which suggests a threshold window from a
+  homing CSV.
+- Batch-mode regression tests.
