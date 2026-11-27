@@ -112,6 +112,74 @@ class ADXL345Endstop:
         return os.path.join("/tmp", name + time.strftime("%Y-%m-%d_%H:%M:%S") + ".csv")
 
 
+# Z probe built from Klipper's own probe helpers, the same way bltouch.py
+# and smart_effector.py do it. The Z ADXL345Endstop is the mcu_probe, so
+# every probing move goes through the same homing hooks as X and Y.
+class ADXL345ZProbe:
+    def __init__(self, config, adxl345probe, mcu_probe):
+        if not hasattr(probe, "DescendToEndstopHelper"):
+            raise config.error(
+                "adxl345_probe: enable_probe needs Klipper from May 2026 or"
+                " newer (probe.DescendToEndstopHelper is missing). Update"
+                " Klipper or set enable_probe: False."
+            )
+        self.printer = config.get_printer()
+        self.adxl345probe = adxl345probe
+        self.mcu_probe = mcu_probe
+        self.probe_offsets = probe.ProbeOffsetsHelper(config)
+        self.param_helper = probe.ProbeParameterHelper(config)
+        # Registers the Z steppers on mcu_probe at klippy:mcu_identify
+        self.homing_helper = probe.DescendToEndstopHelper(
+            config, mcu_probe, self.probe_offsets, self.param_helper
+        )
+        try:
+            # The nozzle touches the bed, so skip axis twist compensation
+            self.probe_session = probe.SampleAveragingHelper(
+                config, self.param_helper, self._start_hw_session,
+                nozzle_probe=True
+            )
+        except TypeError:
+            # Klipper before 020d25e7 (Oct 2026) has no nozzle_probe flag
+            self.probe_session = probe.SampleAveragingHelper(
+                config, self.param_helper, self._start_hw_session
+            )
+        self.cmd_helper = probe.ProbeCommandHelper(
+            config, self, mcu_probe.query_endstop
+        )
+        probe.HomingViaProbeHelper(
+            config, self.probe_offsets.get_offsets()[2], mcu_probe.query_endstop
+        )
+
+    # Main external probe interface
+    def get_probe_params(self, gcmd=None):
+        return self.param_helper.get_probe_params(gcmd)
+
+    def get_offsets(self, gcmd=None):
+        return self.probe_offsets.get_offsets(gcmd)
+
+    def get_status(self, eventtime):
+        return self.cmd_helper.get_status(eventtime)
+
+    def start_probe_session(self, gcmd):
+        return self.probe_session.start_probe_session(gcmd)
+
+    # Hardware probe session used by SampleAveragingHelper
+    def _start_hw_session(self, gcmd):
+        self.homing_helper.clear_trigger_positions()
+        self.adxl345probe.multi_probe_begin()
+        return self
+
+    def run_probe(self, gcmd):
+        self.homing_helper.descend_until_trigger(gcmd)
+
+    def pull_probed_results(self):
+        return self.homing_helper.pull_trigger_positions()
+
+    def end_probe_session(self):
+        self.homing_helper.clear_trigger_positions()
+        self.adxl345probe.multi_probe_end()
+
+
 class ADXL345Probe:
     def __init__(self, config):
         self.config = config
@@ -161,11 +229,6 @@ class ADXL345Probe:
         self.stepper_enable_dwell_time = config.getfloat(
             "stepper_enable_dwell_time", 0.1
         )
-        # Add wrapper methods for endstops
-        self.get_mcu = self.mcu_endstop.get_mcu
-        self.home_start = self.mcu_endstop.home_start
-        self.home_wait = self.mcu_endstop.home_wait
-        self.query_endstop = self.mcu_endstop.query_endstop
         # Register commands and callbacks
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_mux_command(
@@ -176,18 +239,14 @@ class ADXL345Probe:
             desc=self.cmd_SET_ACCEL_PROBE_help,
         )
         if self.enable_probe:
-            self.printer.add_object("probe", self)
-
-            self.position_endstop = config.getfloat("z_offset")
             self.tap_thresh_z = config.getfloat(
                 "tap_thresh_z", self.tap_thresh, minval=TAP_SCALE, maxval=100000.0
             )
             self.tap_dur_z = config.getfloat(
                 "tap_dur_z", self.tap_dur, above=DUR_SCALE, maxval=0.1
             )
-            self.printer.register_event_handler(
-                "klippy:mcu_identify", self.handle_mcu_identify
-            )
+            self.z_probe = ADXL345ZProbe(config, self, ADXL345Endstop(self, "z"))
+            self.printer.add_object("probe", self.z_probe)
         else:
             # Older configs set z_offset even without a probe, because it
             # used to be required. Accept and ignore it.
@@ -236,13 +295,6 @@ class ADXL345Probe:
         chip.set_reg(REG_THRESH_TAP, int(tap_thresh / TAP_SCALE))
         chip.set_reg(REG_DUR, int(tap_dur / DUR_SCALE))
 
-    def handle_mcu_identify(self):
-        self.phoming = self.printer.lookup_object("homing")
-        kin = self.printer.lookup_object("toolhead").get_kinematics()
-        for stepper in kin.get_steppers():
-            if stepper.is_active_axis("z"):
-                self.add_stepper(stepper)
-
     def control_fans(self, disable=True):
         for fan in self.disable_fans:
             fan = self.printer.lookup_object(fan)
@@ -260,12 +312,6 @@ class ADXL345Probe:
     def multi_probe_end(self):
         self.control_fans(disable=False)
         self._in_multi_probe = False
-
-    def probing_move(self, pos, speed):
-        return self.phoming.probing_move(self, pos, speed)
-
-    def get_position_endstop(self):
-        return self.position_endstop
 
     def _try_clear_tap(self):
         chip = self.adxl345
@@ -316,12 +362,6 @@ class ADXL345Probe:
         if axis != "z" or not self._in_multi_probe:
             self.control_fans(disable=False)
         # self.init_adxl()
-
-    def add_stepper(self, stepper):
-        self.mcu_endstop.add_stepper(stepper)
-
-    def get_steppers(self):
-        return self.mcu_endstop.get_steppers()
 
     cmd_SET_ACCEL_PROBE_help = "Configure ADXL345 parameters related to probing"
 
