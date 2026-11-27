@@ -202,6 +202,21 @@ def build_cases():
             check_clean,
             expect("Writing homing data to /tmp/adxl_homing-x-"),
         ], cfg_edit=add_option("log_homing_data: True")),
+        # The crash seen on hardware: with logging on, the logger shuts
+        # down from a timer after each move, and its SPI read overlapped
+        # the plugin's own reads (KeyError in serialhdl). Many logged
+        # moves in a row make the overlap near-certain if it can happen.
+        Case("homing_data_log_no_spi_overlap", xy,
+             "G28\nG28\nG28\nG28\nG28\nG28 X\nG28 Y\nG28 X\nG28 Y\n", [
+                 check_clean,
+                 expect_not("FAKE_ADXL concurrent SPI query"),
+                 # The test override homes X and Y on every G28
+                 expect_count("adxl345_probe: arming x", 9),
+                 expect_count("adxl345_probe: arming y", 9),
+                 expect_count("Writing homing data to /tmp/adxl_homing-", 18),
+             ], cfg_edit=lambda c: add_option("log_homing_data: True")(c)
+                + HOMING_OVERRIDE,
+             env={"ADXL_FAKE_SPI_LATENCY": "0.05"}),
         Case("z_probe", zp,
              "ADXL_PROBE_INSPECT\nG28\nPROBE\nG1 Z5\nPROBE_ACCURACY SAMPLES=2\n", [
                  check_clean,

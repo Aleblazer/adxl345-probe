@@ -32,6 +32,7 @@ MAX_TAP_DUR = 0.1
 
 ADXL345_REST_TIME = 0.1
 CLEAR_TAP_TRIES = 8
+LOGGER_STOP_TIMEOUT = 2.0
 
 
 def _reg_value(value, scale):
@@ -424,6 +425,34 @@ class ADXL345Probe:
         if not self.was_measuring:
             chip.set_reg(adxl345.REG_POWER_CTL, 0x00)
 
+    def _wait_for_logger_stop(self, aclient):
+        # Klipper's bulk reader drops a finished client on its next batch
+        # and, if no clients are left, stops measuring from that timer with
+        # an SPI query to the chip. Klipper can't have two SPI queries to
+        # the chip in flight at once: the second crashes klippy with
+        # KeyError ('spi_transfer_response', oid) in serialhdl. So wait for
+        # the reader to let go before any more register access.
+        bulk = getattr(self.adxl345, "batch_bulk", None)
+        if bulk is None:
+            return
+        reactor = self.printer.get_reactor()
+        deadline = reactor.monotonic() + LOGGER_STOP_TIMEOUT
+        handle = aclient.handle_batch
+        while True:
+            clients = bulk.client_cbs
+            # Done once our client is gone and the reader has either
+            # stopped or stays running for other clients
+            if handle not in clients and (clients or not bulk.is_started):
+                return
+            now = reactor.monotonic()
+            if now >= deadline or self.printer.is_shutdown():
+                logging.warning(
+                    "adxl345_probe: accelerometer logger still running"
+                    " %.1fs after the homing move", LOGGER_STOP_TIMEOUT
+                )
+                return
+            reactor.pause(now + 0.02)
+
     def _finish_tap_move(self, endstop, write_log=True):
         aclient, endstop.aclient = endstop.aclient, None
         if aclient is not None:
@@ -432,6 +461,7 @@ class ADXL345Probe:
                 filename = self._log_filename(endstop.axis)
                 aclient.write_to_file(filename)
                 self.gcode.respond_info("Writing homing data to %s" % (filename,))
+            self._wait_for_logger_stop(aclient)
         try:
             endstop.deactivate_gcode.run_gcode_from_command()
         finally:
@@ -440,11 +470,15 @@ class ADXL345Probe:
 
     def end_tap_move(self, endstop):
         toolhead = self.printer.lookup_object("toolhead")
+        tap_clear = False
         try:
             self._disarm(toolhead)
+            # Check before the logger is told to stop, so its shutdown
+            # can't overlap these reads (see _wait_for_logger_stop)
+            tap_clear = self._try_clear_tap()
         finally:
             self._finish_tap_move(endstop)
-        if not self._try_clear_tap():
+        if not tap_clear:
             raise self.printer.command_error(
                 "ADXL345 tap triggered after move, it may be set too sensitive."
             )
