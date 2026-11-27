@@ -61,6 +61,12 @@ The installer:
 Options: `-k DIR` (Klipper checkout), `-s NAME` (service name, for
 multi-instance hosts), `--no-restart`, and `--uninstall`.
 
+Klipper itself still adds `-dirty` to its version and lists
+`klippy/extras/adxl345_probe.py` under "Untracked files" in `klippy.log`.
+That is deliberate: Klipper flags every third-party module this way, even
+ones excluded from git, so support logs show them. It doesn't affect
+Moonraker updates. The exclude entry is what Moonraker checks.
+
 ### Moonraker updates
 
 Add this to `moonraker.conf` (the installer prints it too):
