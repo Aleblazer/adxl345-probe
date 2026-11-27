@@ -100,6 +100,18 @@ PRINT_STATUS = (
 )
 
 
+RESPOND_X = (
+    "\n[gcode_macro RESPOND_X]\n"
+    "gcode:\n"
+    "    {action_respond_info(\"TEST %s\" % params.MSG)}\n"
+)
+
+
+def move_adxl345_section_to_end(cfg):
+    m = re.search(r"\[adxl345\]\n(?:[^\[\n].*\n)*", cfg)
+    return cfg[:m.start()] + cfg[m.end():] + "\n" + m.group(0)
+
+
 def add_option(option):
     def edit(cfg):
         return cfg.replace("[adxl345_probe]\n", "[adxl345_probe]\n%s\n" % option)
@@ -135,6 +147,29 @@ def build_cases():
                         "adxl345_probe Y: tap_thresh=13000 tap_dur=0.0200",
                         "STATUS x=20000 y=13000"),
              ], cfg_edit=lambda c: c + PRINT_STATUS),
+        Case("per_axis_gcode", xy, "G28 X\nG28 Y\n", [
+            check_clean,
+            expect_count("TEST activate_x\n", 1),
+            expect_count("TEST deactivate_x\n", 1),
+            # Y still uses the shared templates
+            expect_count("TEST activate_gcode\n", 1),
+            expect_count("TEST deactivate_gcode\n", 1),
+        ], cfg_edit=lambda c: add_option(
+            "activate_gcode_x: RESPOND_X MSG=activate_x\n"
+            "deactivate_gcode_x: RESPOND_X MSG=deactivate_x")(c) + RESPOND_X),
+        Case("adxl345_section_after_probe", xy, "G28 X\n", [
+            check_clean, expect_armed("x"),
+        ], cfg_edit=move_adxl345_section_to_end),
+        Case("missing_adxl345_section", xy, "", [
+            expect("chip 'adxl345' has no [adxl345] section"),
+        ], cfg_edit=lambda c: c.replace("[adxl345]\n", "[adxl345 other]\n")),
+        Case("disable_fans_unknown", xy, "", [
+            expect("disable_fans: unknown object 'heater_fan nope'"),
+        ], cfg_edit=add_option("disable_fans: heater_fan nope")),
+        Case("disable_fans_wrong_type", xy, "", [
+            expect("'fan' has no fan_speed"),
+        ], cfg_edit=lambda c: add_option("disable_fans: fan")(c)
+           + "\n[fan]\npin: 11\n"),
         Case("legacy_z_offset_ignored", xy, "G28 X\n", [check_clean],
              cfg_edit=add_option("z_offset: 0")),
         Case("homing_override_full_g28", xy, "G28\nG28\nG28\n", [

@@ -62,6 +62,19 @@ class ADXL345Endstop:
             "tap_dur_" + axis, adxl345probe.tap_dur,
             above=DUR_SCALE, maxval=MAX_TAP_DUR
         )
+        # activate_gcode_<axis> / deactivate_gcode_<axis> override the
+        # shared templates for this axis only
+        gcode_macro = self.printer.load_object(config, "gcode_macro")
+        self.activate_gcode = adxl345probe.activate_gcode
+        if config.get("activate_gcode_" + axis, None) is not None:
+            self.activate_gcode = gcode_macro.load_template(
+                config, "activate_gcode_" + axis
+            )
+        self.deactivate_gcode = adxl345probe.deactivate_gcode
+        if config.get("deactivate_gcode_" + axis, None) is not None:
+            self.deactivate_gcode = gcode_macro.load_template(
+                config, "deactivate_gcode_" + axis
+            )
         self.printer.register_event_handler(
             "homing:homing_move_begin", self.handle_homing_move_begin
         )
@@ -219,7 +232,18 @@ class ADXL345Probe:
         )
         self.debug = config.getboolean("debug", False)
 
-        self.adxl345 = self.printer.lookup_object(adxl345_name)
+        # load_object() so [adxl345] may come before or after this section
+        if not config.has_section(adxl345_name):
+            raise config.error(
+                "adxl345_probe: chip '%s' has no [%s] section"
+                % (adxl345_name, adxl345_name)
+            )
+        self.adxl345 = self.printer.load_object(config, adxl345_name)
+        if not isinstance(self.adxl345, adxl345.ADXL345):
+            raise config.error(
+                "adxl345_probe: [%s] is not an ADXL345" % (adxl345_name,)
+            )
+        self._saved_fan_speeds = {}
         self.stepper_enable = self.printer.load_object(config, "stepper_enable")
         # Tap-move state
         self.was_measuring = False
@@ -260,6 +284,18 @@ class ADXL345Probe:
             self.gcode.respond_info("adxl345_probe: %s" % (msg,))
 
     def handle_connect(self):
+        for name in self.disable_fans:
+            fan = self.printer.lookup_object(name, None)
+            if fan is None:
+                raise self.printer.config_error(
+                    "adxl345_probe: disable_fans: unknown object '%s'" % (name,)
+                )
+            if not hasattr(fan, "fan_speed"):
+                raise self.printer.config_error(
+                    "adxl345_probe: disable_fans: '%s' has no fan_speed;"
+                    " only [heater_fan] and [controller_fan] are supported"
+                    % (name,)
+                )
         dev_id = self.adxl345.read_reg(adxl345.REG_DEVID)
         if dev_id != adxl345.ADXL345_DEV_ID:
             raise self.printer.config_error(
@@ -291,14 +327,16 @@ class ADXL345Probe:
         return thresh_reg, dur_reg
 
     def control_fans(self, disable=True):
-        for fan in self.disable_fans:
-            fan = self.printer.lookup_object(fan)
+        # heater_fan/controller_fan apply fan_speed on their next periodic
+        # update (about once a second)
+        for name in self.disable_fans:
+            fan = self.printer.lookup_object(name)
             if disable:
-                fan._fan_speed = fan.fan_speed
-                fan.fan_speed = 0
-            else:
-                fan.fan_speed = fan._fan_speed
-                fan._fan_speed = 0
+                # Keep the first saved speed if disabled twice in a row
+                self._saved_fan_speeds.setdefault(name, fan.fan_speed)
+                fan.fan_speed = 0.0
+            elif name in self._saved_fan_speeds:
+                fan.fan_speed = self._saved_fan_speeds.pop(name)
 
     def multi_probe_begin(self):
         self._in_multi_probe = True
@@ -324,7 +362,7 @@ class ADXL345Probe:
         if (self.stepper_enable.set_motors_enable(stepper_names, True)
                 and self.stepper_enable_dwell_time):
             toolhead.dwell(self.stepper_enable_dwell_time)
-        self.activate_gcode.run_gcode_from_command()
+        endstop.activate_gcode.run_gcode_from_command()
         try:
             if self.log_homing_data:
                 # Starting a measurement rewrites DATA_FORMAT and BW_RATE,
@@ -386,7 +424,7 @@ class ADXL345Probe:
                 aclient.write_to_file(filename)
                 self.gcode.respond_info("Writing homing data to %s" % (filename,))
         try:
-            self.deactivate_gcode.run_gcode_from_command()
+            endstop.deactivate_gcode.run_gcode_from_command()
         finally:
             if not self._in_multi_probe:
                 self.control_fans(disable=False)
