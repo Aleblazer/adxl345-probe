@@ -143,7 +143,6 @@ class ADXL345Probe:
         self.tap_dur_x = self.tap_dur
         self.tap_dur_y = self.tap_dur
         self.tap_dur_z = self.tap_dur
-        self.position_endstop = config.getfloat("z_offset")
         self.disable_fans = [
             fan.strip() for fan in config.get("disable_fans", "").split(",") if fan
         ]
@@ -179,12 +178,20 @@ class ADXL345Probe:
         if self.enable_probe:
             self.printer.add_object("probe", self)
 
+            self.position_endstop = config.getfloat("z_offset")
             self.tap_thresh_z = config.getfloat(
                 "tap_thresh_z", self.tap_thresh, minval=TAP_SCALE, maxval=100000.0
             )
             self.tap_dur_z = config.getfloat(
                 "tap_dur_z", self.tap_dur, above=DUR_SCALE, maxval=0.1
             )
+            self.printer.register_event_handler(
+                "klippy:mcu_identify", self.handle_mcu_identify
+            )
+        else:
+            # Older configs set z_offset even without a probe, because it
+            # used to be required. Accept and ignore it.
+            config.getfloat("z_offset", None)
         if self.enable_x_homing:
             x_endstop = ADXL345Endstop(self, "x")
             ppins.register_chip("adxl_probe_x", x_endstop)
@@ -206,9 +213,6 @@ class ADXL345Probe:
                 "tap_dur_y", self.tap_dur, above=DUR_SCALE, maxval=0.1
             )
         self.printer.register_event_handler("klippy:connect", self.init_adxl)
-        self.printer.register_event_handler(
-            "klippy:mcu_identify", self.handle_mcu_identify
-        )
 
     def init_adxl(self, axis=None):
         tap_thresh = self.tap_thresh
