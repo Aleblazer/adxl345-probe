@@ -61,17 +61,18 @@ def expect_count(needle, count):
     return check
 
 
-def expect_armed(axis):
-    thresh, dur = XY_REGS[axis]
+def expect_armed(axis, regs=None):
+    thresh, dur = regs or XY_REGS[axis]
 
     def check(log):
-        m = re.search(r"adxl345_probe: arming %s: .*\(THRESH_TAP=(0x..)\).*"
-                      r"\(DUR=(0x..)\)" % axis, log)
-        if m is None:
+        found = re.findall(r"adxl345_probe: arming %s: .*\(THRESH_TAP=(0x..)\)"
+                           r".*\(DUR=(0x..)\)" % axis, log)
+        if not found:
             return "no arming line for %s" % (axis,)
-        if (m.group(1), m.group(2)) != (thresh, dur):
-            return "axis %s armed with THRESH_TAP=%s DUR=%s, expected %s %s" % (
-                axis, m.group(1), m.group(2), thresh, dur)
+        for got in found:
+            if got != (thresh, dur):
+                return "axis %s armed with THRESH_TAP=%s DUR=%s, expected %s %s" % (
+                    axis, got[0], got[1], thresh, dur)
     return check
 
 
@@ -87,6 +88,15 @@ PRINT_ACCEL = (
     "[gcode_macro _PRINT_ACCEL]\n"
     "gcode:\n"
     "    {action_respond_info(\"ACCEL=%d\" % printer.toolhead.max_accel)}\n"
+)
+
+
+PRINT_STATUS = (
+    "[gcode_macro _PRINT_STATUS]\n"
+    "gcode:\n"
+    "    {% set s = printer.adxl345_probe %}\n"
+    "    {action_respond_info(\"STATUS x=%d y=%d\" % (s.x.tap_thresh,"
+    " s.y.tap_thresh))}\n"
 )
 
 
@@ -112,6 +122,19 @@ def build_cases():
             expect_count("adxl345_probe: arming y", 1),
             expect_armed("x"), expect_armed("y"),
         ]),
+        Case("set_accel_probe_live", xy,
+             "SET_ACCEL_PROBE AXIS=X TAP_THRESH=20000 TAP_DUR=0.005\n"
+             "G28 X\nG28 Y\nSET_ACCEL_PROBE AXIS=Q\nSET_ACCEL_PROBE\n"
+             "_PRINT_STATUS\n", [
+                 check_clean,
+                 # 20000 / 612.9 = 32.6 -> 0x21, 0.005 / 0.000625 = 8
+                 expect_armed("x", ("0x21", "0x08")),
+                 expect_armed("y"),
+                 expect("AXIS=Q is not enabled (enabled: X, Y)",
+                        "adxl345_probe X: tap_thresh=20000 tap_dur=0.0050",
+                        "adxl345_probe Y: tap_thresh=13000 tap_dur=0.0200",
+                        "STATUS x=20000 y=13000"),
+             ], cfg_edit=lambda c: c + PRINT_STATUS),
         Case("legacy_z_offset_ignored", xy, "G28 X\n", [check_clean],
              cfg_edit=add_option("z_offset: 0")),
         Case("homing_override_full_g28", xy, "G28\nG28\nG28\n", [

@@ -408,18 +408,57 @@ class ADXL345Probe:
             "/tmp", "adxl_homing-%s-%s.csv" % (axis, now.strftime("%Y%m%d_%H%M%S"))
         )
 
-    cmd_SET_ACCEL_PROBE_help = "Configure ADXL345 parameters related to probing"
+    def get_status(self, eventtime):
+        status = {"tap_thresh": self.tap_thresh, "tap_dur": self.tap_dur}
+        for axis, endstop in self.endstops.items():
+            status[axis] = {"tap_thresh": endstop.tap_thresh,
+                            "tap_dur": endstop.tap_dur}
+        return status
+
+    cmd_SET_ACCEL_PROBE_help = (
+        "Set ADXL345 tap threshold/duration [AXIS=X|Y|Z] [TAP_THRESH=]"
+        " [TAP_DUR=]"
+    )
 
     def cmd_SET_ACCEL_PROBE(self, gcmd):
-        chip = self.adxl345
-        self.tap_thresh = gcmd.get_float(
-            "TAP_THRESH", self.tap_thresh, minval=TAP_SCALE, maxval=MAX_TAP_THRESH
+        axis = gcmd.get("AXIS", None)
+        if axis is None:
+            targets = [self.endstops[a] for a in sorted(self.endstops)]
+        else:
+            axis = axis.strip().lower()
+            if axis not in self.endstops:
+                enabled = ", ".join(a.upper() for a in sorted(self.endstops))
+                raise gcmd.error(
+                    "SET_ACCEL_PROBE: AXIS=%s is not enabled (enabled: %s)"
+                    % (axis.upper(), enabled or "none")
+                )
+            targets = [self.endstops[axis]]
+        tap_thresh = gcmd.get_float(
+            "TAP_THRESH", None, minval=TAP_SCALE, maxval=MAX_TAP_THRESH
         )
-        self.tap_dur = gcmd.get_float(
-            "TAP_DUR", self.tap_dur, above=DUR_SCALE, maxval=MAX_TAP_DUR
+        tap_dur = gcmd.get_float(
+            "TAP_DUR", None, above=DUR_SCALE, maxval=MAX_TAP_DUR
         )
-        chip.set_reg(REG_THRESH_TAP, _reg_value(self.tap_thresh, TAP_SCALE))
-        chip.set_reg(REG_DUR, _reg_value(self.tap_dur, DUR_SCALE))
+        if axis is None:
+            # Without AXIS, also change the defaults the axes started from
+            if tap_thresh is not None:
+                self.tap_thresh = tap_thresh
+            if tap_dur is not None:
+                self.tap_dur = tap_dur
+        for endstop in targets:
+            if tap_thresh is not None:
+                endstop.tap_thresh = tap_thresh
+            if tap_dur is not None:
+                endstop.tap_dur = tap_dur
+            gcmd.respond_info(
+                "adxl345_probe %s: tap_thresh=%.0f tap_dur=%.4f"
+                % (endstop.axis.upper(), endstop.tap_thresh, endstop.tap_dur)
+            )
+        if tap_thresh is not None or tap_dur is not None:
+            gcmd.respond_info(
+                "Used from the next homing/probing move. Copy the values to"
+                " [adxl345_probe] in printer.cfg to keep them."
+            )
 
 
 def load_config(config):
