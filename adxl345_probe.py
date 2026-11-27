@@ -1,19 +1,41 @@
+# ADXL345 tap detection as X/Y homing endstops and as a Z nozzle probe
+#
+# Original ADXL345 probe by jniebuhr (https://github.com/jniebuhr/adxl345-probe)
+# X/Y homing by LynxCrew (https://github.com/LynxCrew/adxl345-probe)
+#
+# This work is licensed under CC BY-NC-SA 4.0
+# (http://creativecommons.org/licenses/by-nc-sa/4.0/).
 import datetime
+import logging
 import os
 
 from . import probe, adxl345
 
 REG_THRESH_TAP = 0x1D
 REG_DUR = 0x21
-REG_INT_MAP = 0x2F
 REG_TAP_AXES = 0x2A
+REG_BW_RATE = 0x2C
 REG_INT_ENABLE = 0x2E
+REG_INT_MAP = 0x2F
 REG_INT_SOURCE = 0x30
+
+INT_SINGLE_TAP = 0x40
+POWER_CTL_MEASURE = 0x08
+DATA_FORMAT_FULL_RES = 0x0B  # Full resolution, +/-16g, as adxl345.py uses
+DATA_FORMAT_INT_INVERT = 0x20  # Interrupt pins active low
+TAP_AXES_XYZ = 0x07
 
 DUR_SCALE = 0.000625  # 0.625 msec / LSB
 TAP_SCALE = 0.0625 * adxl345.FREEFALL_ACCEL  # 62.5mg/LSB * Earth gravity in mm/s**2
+MAX_TAP_THRESH = 100000.0
+MAX_TAP_DUR = 0.1
 
 ADXL345_REST_TIME = 0.1
+CLEAR_TAP_TRIES = 8
+
+
+def _reg_value(value, scale):
+    return max(1, min(255, int(round(value / scale))))
 
 
 # Per-axis endstop. Each homing rail gets its own instance, so Klipper's
@@ -25,17 +47,21 @@ ADXL345_REST_TIME = 0.1
 # treats any endstop that has one as a "probe:z_virtual_endstop" and
 # would try to home the rail through the probe API.
 class ADXL345Endstop:
-    def __init__(self, adxl345probe, axis):
+    def __init__(self, adxl345probe, axis, config):
         self.adxl345probe = adxl345probe
         self.printer = adxl345probe.printer
         self.axis = axis
         self.mcu_endstop = adxl345probe.mcu_endstop
         self.steppers = []
-        self.stepper_enable = self.printer.load_object(
-            self.adxl345probe.config, "stepper_enable"
-        )
-        self.gcode = self.printer.lookup_object("gcode")
         self.aclient = None
+        self.tap_thresh = config.getfloat(
+            "tap_thresh_" + axis, adxl345probe.tap_thresh,
+            minval=TAP_SCALE, maxval=MAX_TAP_THRESH
+        )
+        self.tap_dur = config.getfloat(
+            "tap_dur_" + axis, adxl345probe.tap_dur,
+            above=DUR_SCALE, maxval=MAX_TAP_DUR
+        )
         self.printer.register_event_handler(
             "homing:homing_move_begin", self.handle_homing_move_begin
         )
@@ -77,39 +103,14 @@ class ADXL345Endstop:
     def query_endstop(self, print_time):
         return self.mcu_endstop.query_endstop(print_time)
 
+    # Homing hooks: only react to moves that use this axis's endstop
     def handle_homing_move_begin(self, hmove):
-        if self not in hmove.get_mcu_endstops():
-            return
-
-        # Enabling a motor jolts the gantry, which can trip the tap detector.
-        # Enable the motors first and let them settle before arming.
-        stepper_names = [s.get_name() for s in self.get_steppers()]
-        if self.stepper_enable.set_motors_enable(stepper_names, True):
-            self.printer.lookup_object("toolhead").dwell(
-                self.adxl345probe.stepper_enable_dwell_time
-            )
-
-        self.adxl345probe.init_adxl(self.axis)
-        if self.adxl345probe.log_homing_data:
-            self.aclient = self.adxl345probe.adxl345.start_internal_client()
-
-        self.adxl345probe.probe_prepare(hmove, axis=self.axis)
+        if self in hmove.get_mcu_endstops():
+            self.adxl345probe.begin_tap_move(self)
 
     def handle_homing_move_end(self, hmove):
-        if self not in hmove.get_mcu_endstops():
-            return
-
-        if self.adxl345probe.log_homing_data:
-            self.aclient.finish_measurements()
-            raw_name = self.get_filename()
-            self.aclient.write_to_file(raw_name)
-            self.gcode.respond_info("Writing homing data to %s file" % raw_name)
-        self.adxl345probe.probe_finish(hmove, axis=self.axis)
-
-    def get_filename(self):
-        name = "adxl_homing-"
-        time = datetime.datetime.now()
-        return os.path.join("/tmp", name + time.strftime("%Y-%m-%d_%H:%M:%S") + ".csv")
+        if self in hmove.get_mcu_endstops():
+            self.adxl345probe.end_tap_move(self)
 
 
 # Z probe built from Klipper's own probe helpers, the same way bltouch.py
@@ -184,6 +185,7 @@ class ADXL345Probe:
     def __init__(self, config):
         self.config = config
         self.printer = config.get_printer()
+        self.gcode = self.printer.lookup_object("gcode")
         gcode_macro = self.printer.load_object(config, "gcode_macro")
         self.activate_gcode = gcode_macro.load_template(config, "activate_gcode", "")
         self.deactivate_gcode = gcode_macro.load_template(
@@ -191,46 +193,43 @@ class ADXL345Probe:
         )
         int_pin = config.get("int_pin").strip()
         self.inverted = False
-        self.is_measuring = False
-        self._in_multi_probe = False
         if int_pin.startswith("!"):
             self.inverted = True
             int_pin = int_pin[1:].strip()
         if int_pin != "int1" and int_pin != "int2":
             raise config.error("int_pin must specify one of int1 or int2 pins")
+        self.int_map = 0x40 if int_pin == "int2" else 0x0
         probe_pin = config.get("probe_pin")
         adxl345_name = config.get("chip", "adxl345")
-        self.int_map = 0x40 if int_pin == "int2" else 0x0
         self.tap_thresh = config.getfloat(
-            "tap_thresh", 5000, minval=TAP_SCALE, maxval=100000.0
+            "tap_thresh", 5000, minval=TAP_SCALE, maxval=MAX_TAP_THRESH
         )
-        self.tap_thresh_x = self.tap_thresh
-        self.tap_thresh_y = self.tap_thresh
-        self.tap_thresh_z = self.tap_thresh
-        self.tap_dur = config.getfloat("tap_dur", 0.01, above=DUR_SCALE, maxval=0.1)
-        self.tap_dur_x = self.tap_dur
-        self.tap_dur_y = self.tap_dur
-        self.tap_dur_z = self.tap_dur
+        self.tap_dur = config.getfloat(
+            "tap_dur", 0.01, above=DUR_SCALE, maxval=MAX_TAP_DUR
+        )
         self.disable_fans = [
             fan.strip() for fan in config.get("disable_fans", "").split(",") if fan
         ]
-
-        self.adxl345 = self.printer.lookup_object(adxl345_name)
-        self.next_cmd_time = self.action_end_time = 0.0
-        # Create an "endstop" object to handle the sensor pin
-        ppins = self.printer.lookup_object("pins")
-        pin_params = ppins.lookup_pin(probe_pin, can_invert=True, can_pullup=True)
-        mcu = pin_params["chip"]
-        self.mcu_endstop = mcu.setup_pin("endstop", pin_params)
         self.enable_x_homing = config.getboolean("enable_x_homing", False)
         self.enable_y_homing = config.getboolean("enable_y_homing", False)
         self.enable_probe = config.getboolean("enable_probe", True)
         self.log_homing_data = config.getboolean("log_homing_data", False)
         self.stepper_enable_dwell_time = config.getfloat(
-            "stepper_enable_dwell_time", 0.1
+            "stepper_enable_dwell_time", 0.1, minval=0.0
         )
+        self.debug = config.getboolean("debug", False)
+
+        self.adxl345 = self.printer.lookup_object(adxl345_name)
+        self.stepper_enable = self.printer.load_object(config, "stepper_enable")
+        # Tap-move state
+        self.was_measuring = False
+        self._in_multi_probe = False
+        # Create an "endstop" object to handle the sensor pin
+        ppins = self.printer.lookup_object("pins")
+        pin_params = ppins.lookup_pin(probe_pin, can_invert=True, can_pullup=True)
+        mcu = pin_params["chip"]
+        self.mcu_endstop = mcu.setup_pin("endstop", pin_params)
         # Register commands and callbacks
-        self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_mux_command(
             "SET_ACCEL_PROBE",
             "CHIP",
@@ -238,62 +237,58 @@ class ADXL345Probe:
             self.cmd_SET_ACCEL_PROBE,
             desc=self.cmd_SET_ACCEL_PROBE_help,
         )
+        self.endstops = {}
+        if self.enable_x_homing:
+            self.endstops["x"] = ADXL345Endstop(self, "x", config)
+            ppins.register_chip("adxl_probe_x", self.endstops["x"])
+        if self.enable_y_homing:
+            self.endstops["y"] = ADXL345Endstop(self, "y", config)
+            ppins.register_chip("adxl_probe_y", self.endstops["y"])
         if self.enable_probe:
-            self.tap_thresh_z = config.getfloat(
-                "tap_thresh_z", self.tap_thresh, minval=TAP_SCALE, maxval=100000.0
-            )
-            self.tap_dur_z = config.getfloat(
-                "tap_dur_z", self.tap_dur, above=DUR_SCALE, maxval=0.1
-            )
-            self.z_probe = ADXL345ZProbe(config, self, ADXL345Endstop(self, "z"))
+            self.endstops["z"] = ADXL345Endstop(self, "z", config)
+            self.z_probe = ADXL345ZProbe(config, self, self.endstops["z"])
             self.printer.add_object("probe", self.z_probe)
         else:
             # Older configs set z_offset even without a probe, because it
             # used to be required. Accept and ignore it.
             config.getfloat("z_offset", None)
-        if self.enable_x_homing:
-            x_endstop = ADXL345Endstop(self, "x")
-            ppins.register_chip("adxl_probe_x", x_endstop)
+        self.printer.register_event_handler("klippy:connect", self.handle_connect)
 
-            self.tap_thresh_x = config.getfloat(
-                "tap_thresh_x", self.tap_thresh, minval=TAP_SCALE, maxval=100000.0
-            )
-            self.tap_dur_x = config.getfloat(
-                "tap_dur_x", self.tap_dur, above=DUR_SCALE, maxval=0.1
-            )
-        if self.enable_y_homing:
-            y_endstop = ADXL345Endstop(self, "y")
-            ppins.register_chip("adxl_probe_y", y_endstop)
+    def _log(self, msg):
+        logging.info("adxl345_probe: %s", msg)
+        if self.debug:
+            self.gcode.respond_info("adxl345_probe: %s" % (msg,))
 
-            self.tap_thresh_y = config.getfloat(
-                "tap_thresh_y", self.tap_thresh, minval=TAP_SCALE, maxval=100000.0
+    def handle_connect(self):
+        dev_id = self.adxl345.read_reg(adxl345.REG_DEVID)
+        if dev_id != adxl345.ADXL345_DEV_ID:
+            raise self.printer.config_error(
+                "adxl345_probe: invalid ADXL345 id (got 0x%02x, expected"
+                " 0x%02x). Check the accelerometer wiring."
+                % (dev_id, adxl345.ADXL345_DEV_ID)
             )
-            self.tap_dur_y = config.getfloat(
-                "tap_dur_y", self.tap_dur, above=DUR_SCALE, maxval=0.1
-            )
-        self.printer.register_event_handler("klippy:connect", self.init_adxl)
+        self.adxl345.set_reg(REG_INT_ENABLE, 0x00)
+        self._program_tap(self.tap_thresh, self.tap_dur)
 
-    def init_adxl(self, axis=None):
-        tap_thresh = self.tap_thresh
-        tap_dur = self.tap_dur
-        if axis == "x":
-            tap_thresh = self.tap_thresh_x
-            tap_dur = self.tap_dur_x
-        elif axis == "y":
-            tap_thresh = self.tap_thresh_y
-            tap_dur = self.tap_dur_y
-        elif axis == "z":
-            tap_thresh = self.tap_thresh_z
-            tap_dur = self.tap_dur_z
+    def _program_tap(self, tap_thresh, tap_dur):
+        # Write everything tap detection depends on. The output data rate
+        # matters too: tap duration is sampled at that rate, and the chip
+        # keeps whatever rate the last ACCELEROMETER_QUERY/SHAPER_CALIBRATE
+        # left behind, so set it explicitly. POWER_CTL is not touched, so a
+        # measurement that is already running carries on.
         chip = self.adxl345
-        chip.set_reg(adxl345.REG_POWER_CTL, 0x00)
-        chip.set_reg(adxl345.REG_DATA_FORMAT, 0x0B)
+        data_format = DATA_FORMAT_FULL_RES
         if self.inverted:
-            chip.set_reg(adxl345.REG_DATA_FORMAT, 0x2B)
+            data_format |= DATA_FORMAT_INT_INVERT
+        thresh_reg = _reg_value(tap_thresh, TAP_SCALE)
+        dur_reg = _reg_value(tap_dur, DUR_SCALE)
+        chip.set_reg(REG_BW_RATE, adxl345.QUERY_RATES[chip.data_rate])
+        chip.set_reg(adxl345.REG_DATA_FORMAT, data_format)
         chip.set_reg(REG_INT_MAP, self.int_map)
-        chip.set_reg(REG_TAP_AXES, 0x7)
-        chip.set_reg(REG_THRESH_TAP, int(tap_thresh / TAP_SCALE))
-        chip.set_reg(REG_DUR, int(tap_dur / DUR_SCALE))
+        chip.set_reg(REG_TAP_AXES, TAP_AXES_XYZ)
+        chip.set_reg(REG_THRESH_TAP, thresh_reg)
+        chip.set_reg(REG_DUR, dur_reg)
+        return thresh_reg, dur_reg
 
     def control_fans(self, disable=True):
         for fan in self.disable_fans:
@@ -314,67 +309,117 @@ class ADXL345Probe:
         self._in_multi_probe = False
 
     def _try_clear_tap(self):
-        chip = self.adxl345
-        tries = 8
-        while tries > 0:
-            val = chip.read_reg(REG_INT_SOURCE)
-            if not (val & 0x40):
+        # Reading INT_SOURCE clears a latched tap. If it keeps coming back,
+        # the threshold is below the machine's background vibration.
+        for _ in range(CLEAR_TAP_TRIES):
+            if not (self.adxl345.read_reg(REG_INT_SOURCE) & INT_SINGLE_TAP):
                 return True
-            tries -= 1
         return False
 
-    def probe_prepare(self, hmove, axis="z"):
-        self.init_adxl(axis)
+    def begin_tap_move(self, endstop):
+        toolhead = self.printer.lookup_object("toolhead")
+        # Enabling a motor jolts the gantry, which can trip the tap detector.
+        # Enable the motors first and let them settle before arming.
+        stepper_names = [s.get_name() for s in endstop.get_steppers()]
+        if (self.stepper_enable.set_motors_enable(stepper_names, True)
+                and self.stepper_enable_dwell_time):
+            toolhead.dwell(self.stepper_enable_dwell_time)
         self.activate_gcode.run_gcode_from_command()
-        chip = self.adxl345
-        toolhead = self.printer.lookup_object("toolhead")
-        toolhead.flush_step_generation()
-        toolhead.dwell(ADXL345_REST_TIME)
-        print_time = toolhead.get_last_move_time()
-        clock = self.adxl345.mcu.print_time_to_clock(print_time)
-        chip.set_reg(REG_INT_ENABLE, 0x00, minclock=clock)
-        chip.read_reg(REG_INT_SOURCE)
-        chip.set_reg(REG_INT_ENABLE, 0x40, minclock=clock)
-        self.is_measuring = chip.read_reg(adxl345.REG_POWER_CTL) == 0x08
-        if not self.is_measuring:
-            chip.set_reg(adxl345.REG_POWER_CTL, 0x08, minclock=clock)
-        if not self._try_clear_tap():
-            raise self.printer.command_error(
-                "ADXL345 tap triggered before move, it may be set too sensitive."
-            )
-        if axis != "z" or not self._in_multi_probe:
-            self.control_fans(disable=True)
+        try:
+            if self.log_homing_data:
+                # Starting a measurement rewrites DATA_FORMAT and BW_RATE,
+                # so it has to happen before the tap registers are written.
+                endstop.aclient = self.adxl345.start_internal_client()
+            self._arm(endstop, toolhead)
+        except Exception:
+            # Don't leave the printer in its homing state (e.g. reduced
+            # acceleration from activate_gcode) if arming fails
+            try:
+                self._disarm(toolhead)
+            except Exception:
+                logging.exception("adxl345_probe: disarm after failed arm")
+            self._finish_tap_move(endstop, write_log=False)
+            raise
 
-    def probe_finish(self, hmove, axis="z"):
+    def _arm(self, endstop, toolhead):
         chip = self.adxl345
-        toolhead = self.printer.lookup_object("toolhead")
+        power_ctl = chip.read_reg(adxl345.REG_POWER_CTL)
+        self.was_measuring = bool(power_ctl & POWER_CTL_MEASURE)
+        thresh_reg, dur_reg = self._program_tap(endstop.tap_thresh, endstop.tap_dur)
+        self._log(
+            "arming %s: tap_thresh=%.0f (THRESH_TAP=0x%02x) tap_dur=%.4f"
+            " (DUR=0x%02x) rate=%d"
+            % (endstop.axis, endstop.tap_thresh, thresh_reg,
+               endstop.tap_dur, dur_reg, chip.data_rate)
+        )
+        toolhead.flush_step_generation()
         toolhead.dwell(ADXL345_REST_TIME)
         print_time = toolhead.get_last_move_time()
         clock = chip.mcu.print_time_to_clock(print_time)
         chip.set_reg(REG_INT_ENABLE, 0x00, minclock=clock)
-        if not self.is_measuring:
+        chip.read_reg(REG_INT_SOURCE)
+        chip.set_reg(REG_INT_ENABLE, INT_SINGLE_TAP, minclock=clock)
+        if not self.was_measuring:
+            chip.set_reg(adxl345.REG_POWER_CTL, POWER_CTL_MEASURE, minclock=clock)
+        if not self._try_clear_tap():
+            raise self.printer.command_error(
+                "ADXL345 tap triggered before move, it may be set too sensitive."
+            )
+        if not self._in_multi_probe:
+            self.control_fans(disable=True)
+
+    def _disarm(self, toolhead):
+        chip = self.adxl345
+        toolhead.dwell(ADXL345_REST_TIME)
+        print_time = toolhead.get_last_move_time()
+        clock = chip.mcu.print_time_to_clock(print_time)
+        chip.set_reg(REG_INT_ENABLE, 0x00, minclock=clock)
+        if not self.was_measuring:
             chip.set_reg(adxl345.REG_POWER_CTL, 0x00)
-        self.deactivate_gcode.run_gcode_from_command()
+
+    def _finish_tap_move(self, endstop, write_log=True):
+        aclient, endstop.aclient = endstop.aclient, None
+        if aclient is not None:
+            aclient.finish_measurements()
+            if write_log:
+                filename = self._log_filename(endstop.axis)
+                aclient.write_to_file(filename)
+                self.gcode.respond_info("Writing homing data to %s" % (filename,))
+        try:
+            self.deactivate_gcode.run_gcode_from_command()
+        finally:
+            if not self._in_multi_probe:
+                self.control_fans(disable=False)
+
+    def end_tap_move(self, endstop):
+        toolhead = self.printer.lookup_object("toolhead")
+        try:
+            self._disarm(toolhead)
+        finally:
+            self._finish_tap_move(endstop)
         if not self._try_clear_tap():
             raise self.printer.command_error(
                 "ADXL345 tap triggered after move, it may be set too sensitive."
             )
-        if axis != "z" or not self._in_multi_probe:
-            self.control_fans(disable=False)
-        # self.init_adxl()
+
+    def _log_filename(self, axis):
+        now = datetime.datetime.now()
+        return os.path.join(
+            "/tmp", "adxl_homing-%s-%s.csv" % (axis, now.strftime("%Y%m%d_%H%M%S"))
+        )
 
     cmd_SET_ACCEL_PROBE_help = "Configure ADXL345 parameters related to probing"
 
     def cmd_SET_ACCEL_PROBE(self, gcmd):
         chip = self.adxl345
         self.tap_thresh = gcmd.get_float(
-            "TAP_THRESH", self.tap_thresh, minval=TAP_SCALE, maxval=100000.0
+            "TAP_THRESH", self.tap_thresh, minval=TAP_SCALE, maxval=MAX_TAP_THRESH
         )
         self.tap_dur = gcmd.get_float(
-            "TAP_DUR", self.tap_dur, above=DUR_SCALE, maxval=0.1
+            "TAP_DUR", self.tap_dur, above=DUR_SCALE, maxval=MAX_TAP_DUR
         )
-        chip.set_reg(REG_THRESH_TAP, int(self.tap_thresh / TAP_SCALE))
-        chip.set_reg(REG_DUR, int(self.tap_dur / DUR_SCALE))
+        chip.set_reg(REG_THRESH_TAP, _reg_value(self.tap_thresh, TAP_SCALE))
+        chip.set_reg(REG_DUR, _reg_value(self.tap_dur, DUR_SCALE))
 
 
 def load_config(config):
