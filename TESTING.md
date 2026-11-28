@@ -119,44 +119,55 @@ actually use. A threshold found at 20 mm/s won't hold at 100.
 
 ### With ADXL_TAP_CALIBRATE (recommended)
 
-This drives the toolhead into the end stop on purpose, a known distance
-and a little past, and records what the accelerometer sees. Stand by the
-emergency stop.
+This drives the toolhead into the end stop on purpose, from several
+start points along the axis and a little past the end, and records what
+the accelerometer sees. Stand by the emergency stop.
 
-1. Pick the speed. Start lower than your target, for example
-   `SPEED=50`, then go up in steps (50, 75, 100) once each step works.
-   A miss at speed hits harder.
-2. Run `ADXL_TAP_CALIBRATE AXIS=X SPEED=50`. The motors turn off.
-3. Push the toolhead by hand firmly against the X end stop (the end
+1. Check `[stepper_x]`'s `position_min`/`position_max` match how far the
+   toolhead can really travel. The start points are worked out from
+   them. If they allow more than the machine does, add `TRAVEL=<mm>`
+   (the real distance from the end stop) to every command below.
+2. Pick the speed. By default it's the axis's `homing_speed`. For a first
+   try at a fast homing speed, start lower (for example `SPEED=50`) and
+   go up in steps once each works. A miss at speed hits harder.
+3. Run `ADXL_TAP_CALIBRATE AXIS=X`. The motors turn off, and it lists the
+   start points it will use: 10, 30, 50, 70 and 90% of the travel.
+4. Push the toolhead by hand firmly against the X end stop (the end
    `G28 X` homes to). Check the nozzle is clear of the bed. Let go, and
    don't move anything else before the next step.
-4. Run `ACCEPT`. The toolhead moves 20 mm away and back into the end,
-   three times, pushing about 0.5 mm past it each time. Expect a knock at
-   each hit.
-5. Read the report:
+5. Run `ACCEPT`. The toolhead runs out to each start point and back into
+   the end, pushing about 1 mm past it each time. Expect a knock at each
+   hit.
+6. Read the report. This one is from the test suite's simulated printer:
 
    ```
-   ADXL_TAP_CALIBRATE X: 3 run(s) at 50 mm/s, accel 1500, 20 mm run-up
+   ADXL_TAP_CALIBRATE X: 5 run(s) at 20 mm/s, accel 1500, from 30, 90, 150, 209, 269 mm
      chip x: gravity axis, not used for X/Y homing
-     chip y: travel peak   4000, weakest end-stop hit  19066 mm/s^2
-     chip z: travel peak   1200, weakest end-stop hit   1200 mm/s^2
-     tap_axes=y tap_dur=0.0100 works from 4290 to 19000 mm/s^2 (4.4x)
-     Recommended: tap_thresh_x 7355 (...)
+     chip y: travel peak   1600, weakest end-stop hit  20940 mm/s^2
+     chip z: travel peak    480, weakest end-stop hit    480 mm/s^2
+     Per run on chip y (travel peak / hit):
+       from   30 mm:   1600 /  20940
+       from   90 mm:   1600 /  20966
+       ...
+     tap_axes=y tap_dur=0.0100 works from 1839 to 20839 mm/s^2 (11.3x)
+     Recommended: tap_thresh_x 3065 (...)
    Applied until the next restart. To keep it, put this in [adxl345_probe]:
      tap_axes_x: y
-     tap_thresh_x: 7355
+     tap_thresh_x: 3065
      tap_dur_x: 0.01
    ```
 
-   The wider the range (the `4.4x`), the more margin you have. Under
+   The wider the range (the `11.3x`), the more margin you have. Under
    1.5x is flagged as narrow: lower the speed or the homing acceleration.
-6. The new values are already active. Set `homing_speed` to the speed you
-   calibrated at, then home that axis a few times from mid-travel
-   (phase 2 table) to confirm it on the machine.
-7. Repeat for Y, then copy the lines into `printer.cfg`.
+   The per-run lines show whether some start points shake the toolhead
+   much more than others.
+7. The new values are already active. Make sure `homing_speed` is the
+   speed you calibrated at, then home that axis a few times from
+   different points (phase 2 table) to confirm it on the machine.
+8. Repeat for Y, then copy the lines into `printer.cfg`.
 
 If it reports `No end-stop hit stood out`, the toolhead didn't clearly
-reach the end: push it firmly before `ACCEPT`, or add `OVERSHOOT=1`.
+reach the end: push it firmly before `ACCEPT`, or add `OVERSHOOT=2`.
 Nothing is changed in that case.
 
 ### By hand, from homing logs

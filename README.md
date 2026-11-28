@@ -33,8 +33,9 @@ master is an unfinished refactor that doesn't load. This fork starts from
 - Z probing (`enable_probe: True`) uses Klipper's current probe API.
 - `SET_ACCEL_PROBE AXIS=X|Y|Z` tunes a single axis live.
 - `ADXL_TAP_TEST` checks the wiring and thresholds without moving anything.
-- `ADXL_TAP_CALIBRATE` measures travel vibration and the end-stop hit at a
-  chosen speed, and recommends `tap_axes`, `tap_thresh` and `tap_dur`.
+- `ADXL_TAP_CALIBRATE` measures travel vibration and the end-stop hit from
+  several start points along the axis, and recommends `tap_axes`,
+  `tap_thresh` and `tap_dur`.
 - The installer fails loudly when something goes wrong, keeps Klipper's git
   status clean for Moonraker, and won't restart Klipper during a print.
 - A batch-mode test suite runs the plugin against a real Klipper checkout,
@@ -288,25 +289,41 @@ on. Nothing moves.
 Tap the toolhead by hand to check the threshold, and to confirm that the
 probe pin sees what the chip detects.
 
-`ADXL_TAP_CALIBRATE AXIS=X|Y [SPEED=50] [DISTANCE=20] [OVERSHOOT=0.5]
-[COUNT=3]` finds tap settings for X or Y homing by measuring. **It moves
-the printer.**
+`ADXL_TAP_CALIBRATE AXIS=X|Y [SPEED=] [TRAVEL=] [DISTANCE=]
+[OVERSHOOT=1] [COUNT=]` finds tap settings for X or Y homing by measuring.
+**It moves the printer.**
 
 1. It turns the motors off and asks you to push the toolhead by hand
-   against the end that axis homes to.
-2. Run `ACCEPT` (or `ABORT`). It then moves `DISTANCE` mm away and drives
-   back into the end at `SPEED` mm/s, `COUNT` times, recording the
+   against the end that axis homes to. It lists the moves it will make.
+2. Run `ACCEPT` (or `ABORT`). It then drives the toolhead out and back
+   into the end at `SPEED`, once from each start point, recording the
    accelerometer. The homing acceleration from `activate_gcode` is used,
    as in a real homing move. Each run pushes `OVERSHOOT` mm past where you
    left the toolhead, so it's sure to touch.
 3. It finds, for each choice of `tap_axes` and `tap_dur`, the range of
-   `tap_thresh` that ignores the travel and catches every hit. It
-   recommends the widest, applies it until the next restart, and prints
-   the lines to copy into `printer.cfg`. The motors are turned off again
-   at the end, so home before printing.
+   `tap_thresh` that ignores the travel and catches every hit, in every
+   run. It recommends the widest, applies it until the next restart, and
+   prints the lines to copy into `printer.cfg`, plus each run's travel
+   peak and hit. The motors are turned off again at the end, so home
+   before printing.
 
-Use your real `homing_speed` as `SPEED`. Results depend on speed, and the
-command notes when they differ. The recording is saved to
+Everything is sized from your printer's config, so the defaults suit any
+machine:
+
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `SPEED` | the axis's `homing_speed` | Up to `max_velocity`. Calibrate at the speed you home at. |
+| `TRAVEL` | the distance from `position_endstop` to the far limit (`position_min`/`position_max`) | Lower it if the toolhead can't really go that far. |
+| `DISTANCE` | runs start at 10, 30, 50, 70 and 90% of `TRAVEL` | Give a single distance to test only that start point. |
+| `OVERSHOOT` | 1 mm | 0.2 to 3. |
+| `COUNT` | 1 pass over the start points (3 with `DISTANCE`) | |
+
+Several start points matter. The biggest travel vibration is usually the
+jolt as the toolhead reaches full speed, and its size depends on where on
+the axis that happens. One start point can under-read it by half.
+
+Start points too close to reach `SPEED` at the homing acceleration move
+out to the closest one that does. The recording is saved to
 `/tmp/adxl_calibrate-<axis>-<time>.csv`, which `scripts/simulate_tap.py`
 can replay.
 
@@ -330,7 +347,7 @@ miss, lower the motor current in `activate_gcode` (with
 | `WARNING: X homing uses chip axis x, which reads ... at rest` | `tap_axes_x` includes the axis gravity is on, so vibration on top of gravity can trigger it during travel. Use `tap_axes_x: auto`. |
 | `No trigger on stepper_x after full movement` | The tap wasn't detected and the axis hit the end of travel. Lower the threshold, or raise `tap_dur`. |
 | `ADXL345 tap triggered after move` | Taps kept arriving after the move ended. Usually ringing from a hard hit, so lower `homing_speed`. |
-| `ADXL_TAP_CALIBRATE`: `No end-stop hit stood out from the travel vibration` | The toolhead never clearly hit the end. Push it firmly against the end before `ACCEPT`, or try `OVERSHOOT=1`. Nothing was changed. |
+| `ADXL_TAP_CALIBRATE`: `No end-stop hit stood out from the travel vibration` | The toolhead never clearly hit the end. Push it firmly against the end before `ACCEPT`, or raise `OVERSHOOT`. Nothing was changed. |
 | `ADXL_TAP_CALIBRATE`: `No threshold catches the hit without also firing during travel` | At this speed the travel vibration is as strong as the hit. Try a lower `SPEED` or homing acceleration, or stiffen the toolboard mount. |
 | `invalid ADXL345 id` at startup | SPI wiring or `[adxl345]` pins are wrong. |
 | `adxl345_probe needs Klipper v0.14.0 or newer` | Update Klipper. |

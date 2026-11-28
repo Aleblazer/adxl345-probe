@@ -58,6 +58,12 @@ CAL_SETTLE = 0.3  # pause between moves
 CAL_MIN_CRUISE = 1.0  # mm at full speed before the end, at least
 CAL_SAMPLE_TIMEOUT = 3.0
 CAL_MAX_COUNT = 10
+# Without DISTANCE, runs start at these fractions of the axis travel. The
+# jolt as the toolhead reaches full speed depends on where on the axis it
+# happens, so one start point isn't enough.
+CAL_SPREAD = (0.1, 0.3, 0.5, 0.7, 0.9)
+CAL_SPREAD_MAX_COUNT = 3
+CAL_MIN_DISTANCE = 20.0
 CAL_REC_FACTOR = 1.75  # recommend at most this times the travel limit
 CAL_NARROW_RATIO = 1.5
 
@@ -157,11 +163,12 @@ def analyze_tap_calibration(samples, axes_map, runs, gravity_axis,
         return result
     for i in sorted(chip):
         series = chip[i]
-        noise = max(max(series[a:b]) for a, b, _ in
-                    (r["range"] for r in result["runs"]))
-        impact = min(max(series[b:c]) for _, b, c in
-                     (r["range"] for r in result["runs"]))
-        result["axes"][i] = {"noise": noise, "impact": impact}
+        # Per run: largest reading in travel, and in the contact window
+        per_run = [(max(series[a:b]), max(series[b:c]))
+                   for a, b, c in (r["range"] for r in result["runs"])]
+        result["axes"][i] = {"noise": max(p[0] for p in per_run),
+                             "impact": min(p[1] for p in per_run),
+                             "runs": per_run}
     for axes in _calibration_axis_sets(gravity_axis, chip):
         values = [max(v) for v in zip(*[chip[i] for i in axes])]
         for dur in CAL_TAP_DURS:
@@ -853,8 +860,8 @@ class ADXL345Probe:
 
     cmd_ADXL_TAP_CALIBRATE_help = (
         "Measure travel vibration and the end-stop hit for X or Y homing,"
-        " and recommend tap settings AXIS=X|Y [SPEED=50] [DISTANCE=20]"
-        " [OVERSHOOT=0.5] [COUNT=3]"
+        " and recommend tap settings AXIS=X|Y [SPEED=<homing_speed>]"
+        " [TRAVEL=<axis length>] [DISTANCE=] [OVERSHOOT=1] [COUNT=]"
     )
 
     def cmd_ADXL_TAP_CALIBRATE(self, gcmd):
@@ -862,10 +869,6 @@ class ADXL345Probe:
         if axis not in ("x", "y"):
             raise gcmd.error("ADXL_TAP_CALIBRATE: AXIS must be X or Y")
         endstop = self._lookup_axis(gcmd, axis)
-        speed = gcmd.get_float("SPEED", 50.0, minval=10.0, maxval=500.0)
-        distance = gcmd.get_float("DISTANCE", 20.0, minval=20.0, maxval=600.0)
-        overshoot = gcmd.get_float("OVERSHOOT", 0.5, minval=0.2, maxval=3.0)
-        count = gcmd.get_int("COUNT", 3, minval=1, maxval=CAL_MAX_COUNT)
         toolhead = self.printer.lookup_object("toolhead")
         kin = toolhead.get_kinematics()
         rails = getattr(kin, "rails", None)
@@ -884,18 +887,36 @@ class ADXL345Probe:
         hinfo = rail.get_homing_info()
         pos_min, pos_max = rail.get_range()
         sign = 1.0 if hinfo.positive_dir else -1.0
+        # Everything is sized from this printer's config: the speed it
+        # homes at, its max_velocity, and how far the axis can travel
         room = (hinfo.position_endstop - pos_min if hinfo.positive_dir
                 else pos_max - hinfo.position_endstop)
-        if distance + overshoot > room:
-            raise gcmd.error(
-                "ADXL_TAP_CALIBRATE: DISTANCE=%.1f plus OVERSHOOT=%.1f is more"
-                " than the %.1f mm %s can travel from its end stop"
-                % (distance, overshoot, room, rail.get_name()))
         max_velocity = toolhead.get_max_velocity()[0]
-        if speed > max_velocity:
+        speed = gcmd.get_float("SPEED", min(hinfo.speed, max_velocity),
+                               minval=5.0, maxval=max_velocity)
+        overshoot = gcmd.get_float("OVERSHOOT", 1.0, minval=0.2, maxval=3.0)
+        if room < CAL_MIN_DISTANCE + overshoot:
             raise gcmd.error(
-                "ADXL_TAP_CALIBRATE: SPEED=%.0f is above max_velocity (%.0f)"
-                % (speed, max_velocity))
+                "ADXL_TAP_CALIBRATE: %s can only travel %.1f mm from its end"
+                " stop; check position_min/position_max"
+                % (rail.get_name(), room))
+        # TRAVEL: how far the toolhead can really go from the end stop, for
+        # when position_min/position_max allow more than the machine does
+        travel = gcmd.get_float("TRAVEL", room,
+                                minval=CAL_MIN_DISTANCE + overshoot,
+                                maxval=room)
+        usable = travel - overshoot
+        distance = gcmd.get_float("DISTANCE", None, minval=CAL_MIN_DISTANCE,
+                                  maxval=usable)
+        if distance is None:
+            distances = sorted(set(
+                round(max(CAL_MIN_DISTANCE, f * usable), 1)
+                for f in CAL_SPREAD))
+            count = gcmd.get_int("COUNT", 1, minval=1,
+                                 maxval=CAL_SPREAD_MAX_COUNT)
+        else:
+            distances = [distance]
+            count = gcmd.get_int("COUNT", 3, minval=1, maxval=CAL_MAX_COUNT)
         print_stats = self.printer.lookup_object("print_stats", None)
         if print_stats is not None:
             state = print_stats.get_status(
@@ -921,23 +942,32 @@ class ADXL345Probe:
                 " finish it first")
         self._cal = {
             "endstop": endstop, "axis": axis, "index": index, "rail": rail,
-            "speed": speed, "distance": distance, "overshoot": overshoot,
-            "count": count, "sign": sign, "hinfo": hinfo,
+            "speed": speed, "distances": distances, "overshoot": overshoot,
+            "count": count, "sign": sign, "hinfo": hinfo, "travel": travel,
         }
         self.gcode.run_script_from_command("M84")
         end_name = "maximum" if hinfo.positive_dir else "minimum"
+        name = axis.upper()
+        if travel < room:
+            travel_note = "TRAVEL=%.0f" % (travel,)
+        else:
+            travel_note = (
+                "%.0f mm of travel from [%s] position_min/position_max. If"
+                " the toolhead can't really go that far, ABORT and add"
+                " TRAVEL=<mm>" % (travel, rail.get_name()))
         gcmd.respond_info(
             "ADXL_TAP_CALIBRATE %s: motors are off and nothing is homed.\n"
             "Push the toolhead by hand firmly against the %s %s end, where"
             " G28 %s stops (position_endstop %.1f). Make sure the nozzle is"
             " clear of the bed, then let go.\n"
             "Run ACCEPT to start, or ABORT to cancel.\n"
-            "ACCEPT moves %s: %d time(s) %.0f mm away and back into the end at"
-            " %.0f mm/s, pushing %.1f mm past where you left it. Keep a hand"
-            " on the emergency stop."
-            % (axis.upper(), axis.upper(), end_name, axis.upper(),
-               hinfo.position_endstop, axis.upper(), count, distance, speed,
-               overshoot))
+            "ACCEPT moves %s %d time(s): out to %s mm from the end, and back"
+            " into it at %.0f mm/s, pushing %.1f mm past where you left it."
+            " Based on %s. Keep a hand on the emergency stop."
+            % (name, name, end_name, name, hinfo.position_endstop, name,
+               count * len(distances),
+               ", ".join("%.0f" % d for d in distances), speed, overshoot,
+               travel_note))
 
     def _cal_unregister(self):
         self.gcode.register_command("ACCEPT", None)
@@ -961,7 +991,7 @@ class ADXL345Probe:
             yield_cb=lambda: reactor.pause(reactor.monotonic() + 0.001))
         filename = self._write_calibration_csv(cal, runs, samples, accel)
         gcmd.respond_info(self._calibration_report(cal, result, accel,
-                                                   filename))
+                                                   filename, runs))
 
     def _run_calibration(self, cal):
         toolhead = self.printer.lookup_object("toolhead")
@@ -972,7 +1002,6 @@ class ADXL345Probe:
         # moving to position_endstop pushes that far past where it really
         # is, and every move stays inside the axis limits
         contact = end - sign * cal["overshoot"]
-        start = contact - sign * cal["distance"]
         pos = toolhead.get_position()
         pos[index] = contact
         toolhead.set_position(pos, homing_axes=cal["axis"])
@@ -991,12 +1020,23 @@ class ADXL345Probe:
             # real homing move would
             accel = toolhead.get_max_velocity()[1]
             runup = speed * speed / (2.0 * accel)
-            if cal["distance"] < runup + CAL_MIN_CRUISE:
+            needed = runup + CAL_MIN_CRUISE
+            distances = cal["distances"]
+            if len(distances) == 1 and distances[0] < needed:
                 raise self.printer.command_error(
                     "ADXL_TAP_CALIBRATE: at accel %.0f the toolhead needs %.1f"
                     " mm to reach %.0f mm/s; use DISTANCE=%.0f or more"
-                    % (accel, runup, speed,
-                       math.ceil(runup + CAL_MIN_CRUISE)))
+                    % (accel, runup, speed, math.ceil(needed)))
+            if needed > cal["travel"] - cal["overshoot"]:
+                raise self.printer.command_error(
+                    "ADXL_TAP_CALIBRATE: at accel %.0f the toolhead needs %.1f"
+                    " mm to reach %.0f mm/s, more than this axis can travel;"
+                    " use a lower SPEED" % (accel, runup, speed))
+            # Start points too close to reach full speed move out to the
+            # closest one that does
+            distances = sorted(set(round(max(d, needed), 1)
+                                   for d in distances))
+            cal["distances"] = distances
             # Decelerate within the last part of the overshoot, so the
             # toolhead reaches the end at full speed as when homing.
             # minimum_cruise_ratio limits how fast a short move can slow
@@ -1004,20 +1044,21 @@ class ADXL345Probe:
             mcr = getattr(toolhead, "min_cruise_ratio", 0.5)
             stop_accel = (2.0 * speed * speed
                           / (cal["overshoot"] * max(0.05, 1.0 - mcr)))
-            move_time = speed / accel + (cal["distance"] - runup) / speed
             aclient = self.adxl345.start_internal_client()
-            for _ in range(cal["count"]):
-                run = {"speed": speed}
+            plan = [d for _ in range(cal["count"]) for d in distances]
+            for distance in plan:
+                move_time = speed / accel + (distance - runup) / speed
+                run = {"speed": speed, "distance": distance}
                 away = list(pos)
-                away[index] = start
+                away[index] = contact - sign * distance
                 toolhead.move(away, speed)
                 toolhead.dwell(CAL_SETTLE)
                 target = list(pos)
                 target[index] = contact
                 toolhead.move(target, speed)
                 toolhead.register_lookahead_callback(
-                    lambda t, run=run: run.update(
-                        contact=t, start=t - move_time))
+                    lambda t, run=run, mt=move_time: run.update(
+                        contact=t, start=t - mt))
                 toolhead.set_max_velocities(None, stop_accel, None, None)
                 try:
                     target = list(pos)
@@ -1068,13 +1109,16 @@ class ADXL345Probe:
         now = datetime.datetime.now()
         filename = os.path.join("/tmp", "adxl_calibrate-%s-%s.csv" % (
             cal["axis"], now.strftime("%Y%m%d_%H%M%S")))
-        header = ["# ADXL_TAP_CALIBRATE axis=%s speed=%.1f distance=%.1f"
-                  " overshoot=%.2f accel=%.0f" % (
-                      cal["axis"], cal["speed"], cal["distance"],
-                      cal["overshoot"], accel)]
+        header = ["# ADXL_TAP_CALIBRATE axis=%s speed=%.1f distance=%s"
+                  " overshoot=%.2f accel=%.0f travel=%.1f" % (
+                      cal["axis"], cal["speed"],
+                      ",".join("%.1f" % d for d in cal["distances"]),
+                      cal["overshoot"], accel, cal["travel"])]
         for n, run in enumerate(runs):
-            header.append("# run %d: start=%.6f contact=%.6f end=%.6f" % (
-                n + 1, run["start"], run["contact"], run["end"]))
+            header.append(
+                "# run %d: start=%.6f contact=%.6f end=%.6f distance=%.1f" % (
+                    n + 1, run["start"], run["contact"], run["end"],
+                    run["distance"]))
         header.append("#time,accel_x,accel_y,accel_z")
 
         def write_impl():
@@ -1091,12 +1135,13 @@ class ADXL345Probe:
         proc.start()
         return filename
 
-    def _calibration_report(self, cal, result, accel, filename):
+    def _calibration_report(self, cal, result, accel, filename, runs):
         endstop, axis = cal["endstop"], cal["axis"]
         name = axis.upper()
         lines = ["ADXL_TAP_CALIBRATE %s: %d run(s) at %.0f mm/s, accel %.0f,"
-                 " %.0f mm run-up" % (name, cal["count"], cal["speed"],
-                                      accel, cal["distance"])]
+                 " from %s mm" % (name, len(runs), cal["speed"], accel,
+                                  ", ".join("%.0f" % d
+                                            for d in cal["distances"]))]
         if "error" in result:
             lines.append("  " + result["error"])
             lines.append("Data: %s" % (filename,))
@@ -1120,7 +1165,8 @@ class ADXL345Probe:
                 lines.append(
                     "  No end-stop hit stood out from the travel vibration."
                     " Make sure the toolhead was pressed against the end"
-                    " before ACCEPT; if it was, try OVERSHOOT=1.")
+                    " before ACCEPT; if it was, try OVERSHOOT=%.1f."
+                    % (min(3.0, cal["overshoot"] * 2),))
             else:
                 lines.append(
                     "  No threshold catches the hit without also firing"
@@ -1133,6 +1179,14 @@ class ADXL345Probe:
         lo, hi, rec = best["lo"], best["hi"], best["rec"]
         thresh = int(round(rec * TAP_SCALE))
         axes_str = _format_tap_axes(best["axes"])
+        # Per run, on the recommended axes: shows how the travel peak
+        # depends on where the move started
+        lines.append("  Per run on chip %s (travel peak / hit):" % (axes_str,))
+        for n, run in enumerate(runs):
+            noise = max(result["axes"][i]["runs"][n][0] for i in best["axes"])
+            impact = max(result["axes"][i]["runs"][n][1] for i in best["axes"])
+            lines.append("    from %4.0f mm: %6.0f / %6.0f"
+                         % (run["distance"], noise, impact))
         lines.append("  tap_axes=%s tap_dur=%.4f works from %.0f to %.0f"
                      " mm/s^2 (%.1fx)" % (axes_str, best["dur"],
                                           lo * TAP_SCALE, hi * TAP_SCALE,

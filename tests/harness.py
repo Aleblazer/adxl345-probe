@@ -194,5 +194,9 @@ adxl345.ADXL345._finish_measurements = fake_finish_measurements
 adxl345.ADXL345._process_batch = fake_process_batch
 if WALL:
     adxl345.AccelQueryHelper.get_samples = fake_get_samples
+    # fake_get_samples reads the whole test back from the trapq history,
+    # which Klipper normally trims to the last 30 s
+    import extras.motion_queuing as motion_queuing
+    motion_queuing.MOVE_HISTORY_EXPIRE = 1e9
 
 runpy.run_path(sys.argv[0], run_name="__main__")
