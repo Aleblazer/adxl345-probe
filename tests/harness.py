@@ -89,6 +89,25 @@ def fake_read_reg(self, reg):
     return registers.get(reg, 0x00)
 
 
+import extras.bus as bus  # noqa: E402
+orig_spi_transfer = bus.MCU_SPI.spi_transfer
+REG_BURST_READ = 0xC0  # read + multi-byte
+
+
+def fake_spi_transfer(self, data, minclock=0, reqclock=0):
+    # Burst read of the data registers (adxl345_probe's resting reading).
+    # Batch mode answers every query with zeros, so fake it here.
+    if data and data[0] == (REG_DATAX0 | REG_BURST_READ):
+        if spi_busy[0]:
+            raise RuntimeError("FAKE_ADXL concurrent SPI query (burst read)")
+        resp = [0] + [data_reg(REG_DATAX0 + i) for i in range(len(data) - 1)]
+        return {"response": bytes(resp)}
+    return orig_spi_transfer(self, data, minclock=minclock, reqclock=reqclock)
+
+
+bus.MCU_SPI.spi_transfer = fake_spi_transfer
+
+
 def fake_set_reg(self, reg, val, minclock=0):
     # Still emit the SPI command so the output stream is realistic
     self.spi.spi_send([reg, val & 0xFF], minclock=minclock)

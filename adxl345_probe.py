@@ -538,10 +538,15 @@ class ADXL345Probe:
         sums = [0.0, 0.0, 0.0]
         for _ in range(samples):
             reactor.pause(reactor.monotonic() + 0.01)
+            # All six data registers in one burst. Reading them one at a
+            # time can mix bytes from different samples (at 3200 Hz a new
+            # one arrives every 0.3 ms), which the datasheet warns about.
+            params = chip.spi.spi_transfer(
+                [REG_DATAX0 | adxl345.REG_MOD_READ | adxl345.REG_MOD_MULTI]
+                + [0x00] * 6)
+            data = bytearray(params["response"])[1:7]
             for i in range(3):
-                lo = chip.read_reg(REG_DATAX0 + 2 * i)
-                hi = chip.read_reg(REG_DATAX0 + 2 * i + 1)
-                raw = (hi << 8) | lo
+                raw = data[2 * i] | (data[2 * i + 1] << 8)
                 if raw & 0x8000:
                     raw -= 0x10000
                 sums[i] += raw * scales[i]
