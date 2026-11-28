@@ -16,8 +16,13 @@ Throughout:
   then prints the values written to the chip:
 
   ```
-  adxl345_probe: arming x: tap_thresh=12000 (THRESH_TAP=0x14) tap_dur=0.0100 (DUR=0x10) rate=3200
+  adxl345_probe: arming x: tap_thresh=8000 (THRESH_TAP=0x0d) tap_dur=0.0100 (DUR=0x10) tap_axes=y,z (TAP_AXES=0x03) rate=3200
   ```
+
+- **If a homing move stops early, run `M84` before anything else.**
+  Klipper accepts the trigger, so it now believes the axis is homed at
+  the spot where it stopped. Any later move to a real coordinate can then
+  drive the toolhead into the frame.
 
 - Back up `printer.cfg` before each change.
 
@@ -50,7 +55,10 @@ Throughout:
 This checks the wiring from the ADXL's INT1 to `probe_pin`, and gives a
 first feel for the threshold.
 
-1. `ADXL_TAP_TEST AXIS=X DURATION=20`
+1. `ADXL_TAP_TEST AXIS=X DURATION=20`. The first line shows the chip's
+   resting reading and which axis gravity is on, and `tap_axes` must not
+   include that axis. On a Nitehawk36 mounted upright, gravity is on chip
+   x and X/Y homing uses `y,z`.
 2. While it listens, tap the toolhead lightly with a fingertip in the X
    direction, then a bit harder, then bump it with the side of your hand.
 3. Each detected tap prints `tap N: probe_pin triggered`.
@@ -95,7 +103,7 @@ skipping.
 | What happens | Action |
 | --- | --- |
 | Stops at the end stop, quietly | Good. Go on to Y. |
-| Stops partway, before touching anything | False trigger. Raise `tap_thresh_x` by about 20% and repeat. |
+| Stops partway, before touching anything | False trigger. **`M84` first**, because Klipper now thinks X is homed there. Then raise `tap_thresh_x` by about 20% and repeat. |
 | `tap triggered before move` | Far too sensitive. Raise `tap_thresh_x`. |
 | Reaches the frame and keeps pushing | **Emergency stop now.** Lower `tap_thresh_x` (try halving it), re-run phase 1, then repeat. |
 | The arming line appears twice, or for the wrong axis | Report it with `klippy.log`. That is the bug this fork fixes. |
@@ -119,10 +127,13 @@ contact. Find the low edge and stay well above it.
    It prints the largest vibration during travel, the impact peak, and a
    suggested window between them. If the impact isn't clearly above the
    travel noise, lower the homing speed or acceleration first.
+   Look at the axes that aren't marked as the gravity axis: the
+   suggestion only uses those, matching what the plugin arms.
 2. **Find the low edge.** Lower the threshold in steps of about 10%:
    `SET_ACCEL_PROBE AXIS=X TAP_THRESH=<value>`, then `G28 X`, starting each
    run from mid-travel. The low edge is the first value that stops the
-   move early, before contact. Early stops are harmless.
+   move early, before contact. Early stops don't hit anything, but run
+   `M84` after each one, before the next move.
 3. **Choose.** Set `tap_thresh_x` to 1.5 to 2 times the low edge, and keep
    it inside the suggested window from step 1. Don't search for the high
    edge by provoking misses, because a miss means hitting the frame.

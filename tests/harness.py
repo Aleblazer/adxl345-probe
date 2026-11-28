@@ -24,6 +24,8 @@
 # Environment:
 #   ADXL_FAKE_TAP_LATCHED=1  INT_SOURCE always reports a single tap, to
 #                            exercise the "triggered before move" path.
+#   ADXL_FAKE_GRAVITY_AXIS=a Chip axis (x, y or z; default z) whose data
+#                            registers read +1 g, as at rest.
 #   ADXL_FAKE_SPI_LATENCY=s  Seconds per register read (default 0.003).
 #                            Batch mode runs moves far faster than real
 #                            time, so a longer read is what lets Klipper's
@@ -42,6 +44,17 @@ REG_INT_SOURCE = 0x30
 ADXL345_DEV_ID = 0xE5
 SPI_LATENCY = float(os.environ.get("ADXL_FAKE_SPI_LATENCY", "0.003"))
 tap_latched = os.environ.get("ADXL_FAKE_TAP_LATCHED") == "1"
+gravity_axis = "xyz".index(os.environ.get("ADXL_FAKE_GRAVITY_AXIS", "z"))
+REG_DATAX0 = 0x32
+
+
+def data_reg(reg):
+    # Little-endian 16-bit readings: +1 g on the gravity axis, 0 elsewhere
+    axis, high = divmod(reg - REG_DATAX0, 2)
+    scale = adxl345.SCALE_Z if axis == 2 else adxl345.SCALE_XY
+    raw = int(round(adxl345.FREEFALL_ACCEL / scale)) if axis == gravity_axis else 0
+    raw &= 0xFFFF
+    return (raw >> 8) if high else (raw & 0xFF)
 registers = {}
 spi_busy = [False]
 measuring = set()
@@ -63,6 +76,8 @@ def fake_read_reg(self, reg):
         return ADXL345_DEV_ID
     if reg == REG_INT_SOURCE:
         return 0x40 if tap_latched else 0x00
+    if REG_DATAX0 <= reg < REG_DATAX0 + 6:
+        return data_reg(reg)
     return registers.get(reg, 0x00)
 
 

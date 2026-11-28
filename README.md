@@ -148,6 +148,17 @@ int_pin: int1
 #tap_dur_y:
 #tap_dur_z:
 #   Per-axis values. They default to tap_thresh / tap_dur.
+#tap_axes: auto
+#tap_axes_x:
+#tap_axes_y:
+#tap_axes_z:
+#   Which of the ADXL345's own axes (x, y, z as printed on the chip, not
+#   the printer's axes, and independent of axes_map) take part in tap
+#   detection, e.g. "y,z". The chip compares each axis's raw reading,
+#   gravity included, with tap_thresh, so the axis pointing up already
+#   reads about 9800 mm/s^2 at rest. "auto" (the default) finds that
+#   axis at startup and leaves it out for X and Y homing; Z probing uses
+#   all three. The per-axis options default to tap_axes.
 #activate_gcode:
 #deactivate_gcode:
 #   G-code run once before and once after every homing or probing move,
@@ -261,20 +272,23 @@ end stop) so the next axis doesn't start against the frame.
 
 ## Commands
 
-`SET_ACCEL_PROBE [AXIS=X|Y|Z] [TAP_THRESH=<mm/s^2>] [TAP_DUR=<s>]` changes
-the tap settings live, without a restart. With `AXIS`, it changes that axis
+`SET_ACCEL_PROBE [AXIS=X|Y|Z] [TAP_THRESH=<mm/s^2>] [TAP_DUR=<s>]
+[TAP_AXES=auto|x,y,z]` changes the tap settings live, without a restart. With `AXIS`, it changes that axis
 only. Without `AXIS`, it changes every enabled axis and the defaults. With
 no values, it prints the current settings. Changes take effect from the
 next homing or probing move and are lost on restart, so copy them into
 `printer.cfg`.
 
 `ADXL_TAP_TEST AXIS=X|Y|Z [DURATION=10]` arms tap detection with that
-axis's settings and reports each tap for `DURATION` seconds. Nothing moves.
+axis's settings and reports each tap for `DURATION` seconds. It also
+prints the chip's resting reading on each axis and which axis gravity is
+on. Nothing moves.
 Tap the toolhead by hand to check the threshold, and to confirm that the
 probe pin sees what the chip detects.
 
-`printer["adxl345_probe"]` reports `tap_thresh` and `tap_dur`, plus
-`x`/`y`/`z` sub-objects for the enabled axes, e.g.
+`printer["adxl345_probe"]` reports `tap_thresh`, `tap_dur` and
+`gravity_axis`, plus `x`/`y`/`z` sub-objects for the enabled axes (with
+`tap_thresh`, `tap_dur` and the `tap_axes` in use), e.g.
 `printer.adxl345_probe.x.tap_thresh`.
 
 ## Troubleshooting
@@ -282,6 +296,8 @@ probe pin sees what the chip detects.
 | Message | Meaning |
 | --- | --- |
 | `ADXL345 tap triggered before move, it may be set too sensitive.` | The chip kept reporting taps while armed and still. Raise that axis's threshold. Nothing moved, and `deactivate_gcode` has run. |
+| The axis stops partway, with no error | A false trigger. Klipper now thinks the axis is homed where it stopped, so run `M84` before any other move. Then raise that axis's threshold, and check that `adxl345_probe: arming` in `klippy.log` doesn't list the gravity axis in `tap_axes`. |
+| `WARNING: X homing uses chip axis x, which reads ... at rest` | `tap_axes_x` includes the axis gravity is on, so vibration on top of gravity can trigger it during travel. Use `tap_axes_x: auto`. |
 | `No trigger on stepper_x after full movement` | The tap wasn't detected and the axis hit the end of travel. Lower the threshold, or raise `tap_dur`. |
 | `ADXL345 tap triggered after move` | Taps kept arriving after the move ended. Usually ringing from a hard hit, so lower `homing_speed`. |
 | `invalid ADXL345 id` at startup | SPI wiring or `[adxl345]` pins are wrong. |

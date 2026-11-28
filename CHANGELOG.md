@@ -43,9 +43,21 @@ against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
 - The README used chip and option names the code didn't have
   (`accelerometer_endstop_x`), and wrongly said to remove
   `position_endstop` from X/Y.
+- Klipper shut down with `KeyError: ('spi_transfer_response', 1)` after
+  a homing move with `log_homing_data: True`. The logger's shutdown read
+  of the chip could overlap the plugin's own reads.
+- X/Y homing stopped early, with no contact. The ADXL345 compares each
+  axis's raw reading, gravity included, with `tap_thresh`. On an upright
+  toolboard the vertical axis already reads about 9800 mm/s², so a small
+  vertical shake crossed a 12000 threshold. X/Y homing now leaves the
+  gravity axis out of tap detection (found at startup), and warns if it
+  is included explicitly.
 
 ### Added
 
+- `tap_axes`/`tap_axes_<axis>` (chip axes, default `auto`) and
+  `SET_ACCEL_PROBE TAP_AXES=`. `ADXL_TAP_TEST` and the status object
+  report the resting reading and gravity axis.
 - `SET_ACCEL_PROBE AXIS=X|Y|Z` for live per-axis tuning.
 - `printer["adxl345_probe"]` status, with per-axis values.
 - `ADXL_TAP_TEST AXIS=...`: checks the wiring and thresholds with no motion.

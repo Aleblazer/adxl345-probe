@@ -112,6 +112,15 @@ def move_adxl345_section_to_end(cfg):
     return cfg[:m.start()] + cfg[m.end():] + "\n" + m.group(0)
 
 
+PRINT_STATUS2 = (
+    "[gcode_macro _PRINT_STATUS2]\n"
+    "gcode:\n"
+    "    {% set s = printer.adxl345_probe %}\n"
+    "    {action_respond_info(\"STATUS2 gravity=%s x_axes=%s\" % (s.gravity_axis,"
+    " s.x.tap_axes))}\n"
+)
+
+
 def add_option(option):
     def edit(cfg):
         return cfg.replace("[adxl345_probe]\n", "[adxl345_probe]\n%s\n" % option)
@@ -159,6 +168,37 @@ def build_cases():
             expect("tap 1: probe_pin did NOT trigger",
                    "check that probe_pin is the MCU pin wired"),
         ], env={"ADXL_FAKE_TAP_LATCHED": "1"}),
+        # Nitehawk36 on a vertical mount: gravity on the chip's X axis. The
+        # chip compares raw readings (gravity included) to the threshold,
+        # so X/Y homing must leave that axis out.
+        Case("gravity_axis_excluded", xy, "G28 X\nG28 Y\n_PRINT_STATUS2\n", [
+            check_clean,
+            expect("gravity axis: x",
+                   "arming x: tap_thresh=11000 (THRESH_TAP=0x12)"
+                   " tap_dur=0.0100 (DUR=0x10) tap_axes=y,z (TAP_AXES=0x03)",
+                   "arming y: tap_thresh=13000 (THRESH_TAP=0x15)"
+                   " tap_dur=0.0200 (DUR=0x20) tap_axes=y,z (TAP_AXES=0x03)",
+                   "STATUS2 gravity=x x_axes=y,z"),
+            expect_not("WARNING"),
+        ], cfg_edit=lambda c: c + PRINT_STATUS2,
+           env={"ADXL_FAKE_GRAVITY_AXIS": "x"}),
+        Case("gravity_axis_default_flat_mount", xy, "G28 X\n", [
+            check_clean,
+            expect("gravity axis: z", "tap_axes=x,y (TAP_AXES=0x06)"),
+        ]),
+        Case("gravity_axis_forced_in_warns", xy,
+             "G28 X\nSET_ACCEL_PROBE AXIS=X TAP_AXES=y,z\nG28 X\n"
+             "SET_ACCEL_PROBE AXIS=X TAP_AXES=auto\nSET_ACCEL_PROBE AXIS=X TAP_AXES=q\n", [
+                 check_clean,
+                 expect("WARNING: X homing uses chip axis x, which reads 980",
+                        "adxl345_probe X: tap_thresh=11000 tap_dur=0.0100 tap_axes=y,z\n",
+                        "tap_axes=y,z (auto)",
+                        "tap_axes must be 'auto' or a list of x, y, z"),
+                 # One armed move with the vertical axis included: logged
+                 # once and echoed to the console once
+                 expect_count("WARNING: X homing", 2),
+             ], cfg_edit=add_option("tap_axes_x: x,y,z"),
+             env={"ADXL_FAKE_GRAVITY_AXIS": "x"}),
         Case("per_axis_gcode", xy, "G28 X\nG28 Y\n", [
             check_clean,
             expect_count("TEST activate_x\n", 1),

@@ -24,6 +24,14 @@ POWER_CTL_MEASURE = 0x08
 DATA_FORMAT_FULL_RES = 0x0B  # Full resolution, +/-16g, as adxl345.py uses
 DATA_FORMAT_INT_INVERT = 0x20  # Interrupt pins active low
 TAP_AXES_XYZ = 0x07
+# TAP_AXES enable bits for the chip's own X, Y and Z axes
+TAP_AXIS_BITS = (0x04, 0x02, 0x01)
+CHIP_AXES = "xyz"
+REG_DATAX0 = 0x32
+# Static acceleration above this (in mm/s^2) marks the axis gravity is on
+GRAVITY_AXIS_MIN = 0.5 * adxl345.FREEFALL_ACCEL
+# Warn when resting acceleration plus this margin reaches the threshold
+GRAVITY_WARN_MARGIN = 3000.0
 
 DUR_SCALE = 0.000625  # 0.625 msec / LSB
 TAP_SCALE = 0.0625 * adxl345.FREEFALL_ACCEL  # 62.5mg/LSB * Earth gravity in mm/s**2
@@ -37,6 +45,26 @@ LOGGER_STOP_TIMEOUT = 2.0
 
 def _reg_value(value, scale):
     return max(1, min(255, int(round(value / scale))))
+
+
+def _parse_tap_axes(value, error):
+    # "auto" (None) or a set of chip axis indexes from e.g. "y,z" / "yz"
+    value = value.strip().lower()
+    if value == "auto":
+        return None
+    axes = set()
+    for ch in value.replace(",", " ").replace(" ", ""):
+        if ch not in CHIP_AXES:
+            raise error("tap_axes must be 'auto' or a list of x, y, z"
+                        " (the ADXL345's own axes), got '%s'" % (value,))
+        axes.add(CHIP_AXES.index(ch))
+    if not axes:
+        raise error("tap_axes must name at least one axis")
+    return axes
+
+
+def _format_tap_axes(axes):
+    return ",".join(CHIP_AXES[i] for i in sorted(axes))
 
 
 # Per-axis endstop. Each homing rail gets its own instance, so Klipper's
@@ -62,6 +90,10 @@ class ADXL345Endstop:
         self.tap_dur = config.getfloat(
             "tap_dur_" + axis, adxl345probe.tap_dur,
             above=DUR_SCALE, maxval=MAX_TAP_DUR
+        )
+        self.tap_axes = _parse_tap_axes(
+            config.get("tap_axes_" + axis, adxl345probe.tap_axes_str),
+            config.error
         )
         # activate_gcode_<axis> / deactivate_gcode_<axis> override the
         # shared templates for this axis only
@@ -221,6 +253,14 @@ class ADXL345Probe:
         self.tap_dur = config.getfloat(
             "tap_dur", 0.01, above=DUR_SCALE, maxval=MAX_TAP_DUR
         )
+        # Which of the chip's own axes take part in tap detection. The chip
+        # compares each axis's raw reading, gravity included, against the
+        # threshold, so for X/Y homing "auto" leaves out the axis gravity
+        # is on (found at startup).
+        self.tap_axes_str = config.get("tap_axes", "auto")
+        _parse_tap_axes(self.tap_axes_str, config.error)
+        self.static_accel = None
+        self.vertical_axis = None
         self.disable_fans = [
             fan.strip() for fan in config.get("disable_fans", "").split(",") if fan
         ]
@@ -314,9 +354,79 @@ class ADXL345Probe:
                 % (dev_id, adxl345.ADXL345_DEV_ID)
             )
         self.adxl345.set_reg(REG_INT_ENABLE, 0x00)
-        self._program_tap(self.tap_thresh, self.tap_dur)
+        self._program_tap(self.tap_thresh, self.tap_dur, TAP_AXES_XYZ)
+        self._detect_vertical_axis()
 
-    def _program_tap(self, tap_thresh, tap_dur):
+    def _read_static_accel(self, samples=4):
+        # Average of a few readings from the data registers, in mm/s^2
+        chip = self.adxl345
+        reactor = self.printer.get_reactor()
+        scales = (adxl345.SCALE_XY, adxl345.SCALE_XY, adxl345.SCALE_Z)
+        sums = [0.0, 0.0, 0.0]
+        for _ in range(samples):
+            reactor.pause(reactor.monotonic() + 0.01)
+            for i in range(3):
+                lo = chip.read_reg(REG_DATAX0 + 2 * i)
+                hi = chip.read_reg(REG_DATAX0 + 2 * i + 1)
+                raw = (hi << 8) | lo
+                if raw & 0x8000:
+                    raw -= 0x10000
+                sums[i] += raw * scales[i]
+        return [v / samples for v in sums]
+
+    def _detect_vertical_axis(self):
+        chip = self.adxl345
+        was_measuring = bool(
+            chip.read_reg(adxl345.REG_POWER_CTL) & POWER_CTL_MEASURE
+        )
+        if not was_measuring:
+            chip.set_reg(adxl345.REG_POWER_CTL, POWER_CTL_MEASURE)
+        try:
+            reactor = self.printer.get_reactor()
+            reactor.pause(reactor.monotonic() + 0.05)
+            self.static_accel = self._read_static_accel()
+        finally:
+            if not was_measuring:
+                chip.set_reg(adxl345.REG_POWER_CTL, 0x00)
+        strongest = max(range(3), key=lambda i: abs(self.static_accel[i]))
+        if abs(self.static_accel[strongest]) >= GRAVITY_AXIS_MIN:
+            self.vertical_axis = strongest
+        logging.info(
+            "adxl345_probe: at rest chip x=%.0f y=%.0f z=%.0f mm/s^2;"
+            " gravity axis: %s",
+            self.static_accel[0], self.static_accel[1], self.static_accel[2],
+            CHIP_AXES[self.vertical_axis] if self.vertical_axis is not None
+            else "not found"
+        )
+
+    def _tap_axes(self, endstop):
+        # Chip axes (indexes) used for this endstop's tap detection
+        if endstop.tap_axes is not None:
+            return set(endstop.tap_axes)
+        axes = {0, 1, 2}
+        if endstop.axis in "xy" and self.vertical_axis is not None:
+            axes.discard(self.vertical_axis)
+        return axes
+
+    def _gravity_warning(self, endstop, axes):
+        # X/Y homing on an axis that already sits near the threshold at rest
+        if endstop.axis not in "xy" or self.static_accel is None:
+            return None
+        risky = [i for i in sorted(axes)
+                 if abs(self.static_accel[i]) + GRAVITY_WARN_MARGIN
+                 >= endstop.tap_thresh]
+        if not risky:
+            return None
+        return (
+            "adxl345_probe: WARNING: %s homing uses chip axis %s, which reads"
+            " %s mm/s^2 at rest, close to tap_thresh=%.0f. Gravity alone can"
+            " trigger it during travel; leave that axis out with tap_axes_%s."
+            % (endstop.axis.upper(), _format_tap_axes(risky),
+               "/".join("%.0f" % abs(self.static_accel[i]) for i in risky),
+               endstop.tap_thresh, endstop.axis)
+        )
+
+    def _program_tap(self, tap_thresh, tap_dur, tap_axes_mask):
         # Write everything tap detection depends on. The output data rate
         # matters too: tap duration is sampled at that rate, and the chip
         # keeps whatever rate the last ACCELEROMETER_QUERY/SHAPER_CALIBRATE
@@ -331,7 +441,7 @@ class ADXL345Probe:
         chip.set_reg(REG_BW_RATE, adxl345.QUERY_RATES[chip.data_rate])
         chip.set_reg(adxl345.REG_DATA_FORMAT, data_format)
         chip.set_reg(REG_INT_MAP, self.int_map)
-        chip.set_reg(REG_TAP_AXES, TAP_AXES_XYZ)
+        chip.set_reg(REG_TAP_AXES, tap_axes_mask)
         chip.set_reg(REG_THRESH_TAP, thresh_reg)
         chip.set_reg(REG_DUR, dur_reg)
         return thresh_reg, dur_reg
@@ -393,13 +503,22 @@ class ADXL345Probe:
         chip = self.adxl345
         power_ctl = chip.read_reg(adxl345.REG_POWER_CTL)
         self.was_measuring = bool(power_ctl & POWER_CTL_MEASURE)
-        thresh_reg, dur_reg = self._program_tap(endstop.tap_thresh, endstop.tap_dur)
+        axes = self._tap_axes(endstop)
+        mask = sum(TAP_AXIS_BITS[i] for i in axes)
+        thresh_reg, dur_reg = self._program_tap(
+            endstop.tap_thresh, endstop.tap_dur, mask
+        )
         self._log(
             "arming %s: tap_thresh=%.0f (THRESH_TAP=0x%02x) tap_dur=%.4f"
-            " (DUR=0x%02x) rate=%d"
+            " (DUR=0x%02x) tap_axes=%s (TAP_AXES=0x%02x) rate=%d"
             % (endstop.axis, endstop.tap_thresh, thresh_reg,
-               endstop.tap_dur, dur_reg, chip.data_rate)
+               endstop.tap_dur, dur_reg, _format_tap_axes(axes), mask,
+               chip.data_rate)
         )
+        warning = self._gravity_warning(endstop, axes)
+        if warning:
+            logging.warning(warning)
+            self.gcode.respond_info(warning)
         toolhead.flush_step_generation()
         toolhead.dwell(ADXL345_REST_TIME)
         print_time = toolhead.get_last_move_time()
@@ -515,18 +634,26 @@ class ADXL345Probe:
         was_measuring = bool(
             chip.read_reg(adxl345.REG_POWER_CTL) & POWER_CTL_MEASURE
         )
-        thresh_reg, dur_reg = self._program_tap(endstop.tap_thresh, endstop.tap_dur)
+        axes = self._tap_axes(endstop)
+        mask = sum(TAP_AXIS_BITS[i] for i in axes)
+        thresh_reg, dur_reg = self._program_tap(
+            endstop.tap_thresh, endstop.tap_dur, mask
+        )
         chip.read_reg(REG_INT_SOURCE)
         chip.set_reg(REG_INT_ENABLE, INT_SINGLE_TAP)
         if not was_measuring:
             chip.set_reg(adxl345.REG_POWER_CTL, POWER_CTL_MEASURE)
         gcmd.respond_info(
             "ADXL_TAP_TEST %s: tap_thresh=%.0f (THRESH_TAP=0x%02x)"
-            " tap_dur=%.4f (DUR=0x%02x). Listening for %.0fs; nothing will"
-            " move. Tap the toolhead along %s."
+            " tap_dur=%.4f (DUR=0x%02x) tap_axes=%s. %s Listening for %.0fs;"
+            " nothing will move. Tap the toolhead along %s."
             % (endstop.axis.upper(), endstop.tap_thresh, thresh_reg,
-               endstop.tap_dur, dur_reg, duration, endstop.axis.upper())
+               endstop.tap_dur, dur_reg, _format_tap_axes(axes),
+               self._describe_static(), duration, endstop.axis.upper())
         )
+        warning = self._gravity_warning(endstop, axes)
+        if warning:
+            gcmd.respond_info(warning)
         taps = pin_hits = 0
         try:
             end_time = reactor.monotonic() + duration
@@ -561,16 +688,29 @@ class ADXL345Probe:
                     " SET_ACCEL_PROBE AXIS=%s TAP_THRESH=..." % endstop.axis.upper())
         gcmd.respond_info(msg)
 
+    def _describe_static(self):
+        if self.static_accel is None:
+            return "Resting acceleration not measured yet."
+        return "At rest: chip x=%.0f y=%.0f z=%.0f mm/s^2, gravity on %s." % (
+            self.static_accel[0], self.static_accel[1], self.static_accel[2],
+            "chip " + CHIP_AXES[self.vertical_axis]
+            if self.vertical_axis is not None else "no single axis")
+
     def get_status(self, eventtime):
-        status = {"tap_thresh": self.tap_thresh, "tap_dur": self.tap_dur}
+        status = {
+            "tap_thresh": self.tap_thresh, "tap_dur": self.tap_dur,
+            "gravity_axis": (CHIP_AXES[self.vertical_axis]
+                             if self.vertical_axis is not None else None),
+        }
         for axis, endstop in self.endstops.items():
             status[axis] = {"tap_thresh": endstop.tap_thresh,
-                            "tap_dur": endstop.tap_dur}
+                            "tap_dur": endstop.tap_dur,
+                            "tap_axes": _format_tap_axes(self._tap_axes(endstop))}
         return status
 
     cmd_SET_ACCEL_PROBE_help = (
-        "Set ADXL345 tap threshold/duration [AXIS=X|Y|Z] [TAP_THRESH=]"
-        " [TAP_DUR=]"
+        "Set ADXL345 tap settings [AXIS=X|Y|Z] [TAP_THRESH=] [TAP_DUR=]"
+        " [TAP_AXES=auto|x,y,z]"
     )
 
     def cmd_SET_ACCEL_PROBE(self, gcmd):
@@ -585,6 +725,10 @@ class ADXL345Probe:
         tap_dur = gcmd.get_float(
             "TAP_DUR", None, above=DUR_SCALE, maxval=MAX_TAP_DUR
         )
+        tap_axes_str = gcmd.get("TAP_AXES", None)
+        tap_axes = None
+        if tap_axes_str is not None:
+            tap_axes = _parse_tap_axes(tap_axes_str, gcmd.error)
         if axis is None:
             # Without AXIS, also change the defaults the axes started from
             if tap_thresh is not None:
@@ -596,11 +740,15 @@ class ADXL345Probe:
                 endstop.tap_thresh = tap_thresh
             if tap_dur is not None:
                 endstop.tap_dur = tap_dur
+            if tap_axes_str is not None:
+                endstop.tap_axes = tap_axes
             gcmd.respond_info(
-                "adxl345_probe %s: tap_thresh=%.0f tap_dur=%.4f"
-                % (endstop.axis.upper(), endstop.tap_thresh, endstop.tap_dur)
+                "adxl345_probe %s: tap_thresh=%.0f tap_dur=%.4f tap_axes=%s%s"
+                % (endstop.axis.upper(), endstop.tap_thresh, endstop.tap_dur,
+                   _format_tap_axes(self._tap_axes(endstop)),
+                   " (auto)" if endstop.tap_axes is None else "")
             )
-        if tap_thresh is not None or tap_dur is not None:
+        if tap_thresh is not None or tap_dur is not None or tap_axes_str:
             gcmd.respond_info(
                 "Used from the next homing/probing move. Copy the values to"
                 " [adxl345_probe] in printer.cfg to keep them."
