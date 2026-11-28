@@ -69,5 +69,6 @@ against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
 - `install.sh` with `--uninstall`, `--no-restart`, `-k` and `-s`, plus a
   Moonraker `update_manager` snippet.
 - `scripts/homing_log_peaks.py`, which suggests a threshold window from a
-  homing CSV.
+  homing CSV, and `scripts/simulate_tap.py`, which replays a CSV through
+  a model of the chip's tap detector for candidate settings.
 - Batch-mode regression tests.

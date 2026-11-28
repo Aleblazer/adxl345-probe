@@ -129,6 +129,19 @@ contact. Find the low edge and stay well above it.
    travel noise, lower the homing speed or acceleration first.
    Look at the axes that aren't marked as the gravity axis: the
    suggestion only uses those, matching what the plugin arms.
+
+   Then replay the same CSV through a model of the chip's tap detector,
+   to see when each setting would have fired:
+
+   ```bash
+   ~/adxl345-probe/scripts/simulate_tap.py --axes y,z --thresh 3000,4000,6000,8000 /tmp/adxl_homing-y-*.csv
+   ```
+
+   Pick a threshold that fires at the real contact, not earlier (a
+   false stop) and not only at a later, bigger spike. A bigger spike
+   usually means the axis kept pushing until something gave, such as a
+   belt skipping. If contact shows up mainly on one chip axis, arm just
+   that one (`tap_axes_y: z`) so noise on the other can't false-trigger.
 2. **Find the low edge.** Lower the threshold in steps of about 10%:
    `SET_ACCEL_PROBE AXIS=X TAP_THRESH=<value>`, then `G28 X`, starting each
    run from mid-travel. The low edge is the first value that stops the
