@@ -7,10 +7,13 @@
 # usage: scripts/simulate_tap.py [--axes y,z] [--thresh 3000,4000,...]
 #                                [--dur 0.005,0.01,0.02] CSV...
 #
-# The model: an axis's raw reading (gravity included) rises above the
-# threshold and falls back below it within tap_dur. The tap fires at that
-# falling edge. This is how the ADXL345 datasheet describes single taps;
-# it's a model, not the chip, so confirm the result on the machine.
+# The model: the largest raw reading (gravity included) on the chosen axes
+# rises above the threshold and falls back below it within tap_dur. The
+# tap fires at that falling edge. This is how the ADXL345 datasheet
+# describes single taps, and the same model ADXL_TAP_CALIBRATE uses; it's
+# a model, not the chip, so confirm the result on the machine.
+#
+# ADXL_TAP_CALIBRATE CSVs work too; their "# run" lines are skipped.
 #
 # CSV columns follow [adxl345] axes_map. Without one they are the chip's
 # own axes, the same ones tap_axes uses.
@@ -30,19 +33,19 @@ def load(path):
 
 
 def first_tap(rows, thresh, dur, axes, t_from):
-    above = {a: None for a in axes}
+    # Same model as ADXL_TAP_CALIBRATE: the largest enabled axis reading
+    since = None
     for r in rows:
         t = r[0]
         if t < t_from:
             continue
-        for a in axes:
-            if abs(r[a + 1]) > thresh:
-                if above[a] is None:
-                    above[a] = t
-            elif above[a] is not None:
-                if t - above[a] <= dur:
-                    return t
-                above[a] = None
+        if max(abs(r[a + 1]) for a in axes) > thresh:
+            if since is None:
+                since = t
+        elif since is not None:
+            if t - since <= dur:
+                return t
+            since = None
     return None
 
 

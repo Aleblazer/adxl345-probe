@@ -121,6 +121,25 @@ PRINT_STATUS2 = (
 )
 
 
+PRINT_HOMED = (
+    "[gcode_macro _PRINT_HOMED]\n"
+    "gcode:\n"
+    "    {action_respond_info(\"HOMED='%s'\" % printer.toolhead.homed_axes)}\n"
+)
+
+
+def expect_recommended(axis, low, high):
+    # The recommended threshold printed for printer.cfg is within [low, high]
+    def check(log):
+        m = re.search(r"tap_thresh_%s: (\d+)\n" % axis, log)
+        if not m:
+            return "no recommended tap_thresh_%s" % (axis,)
+        value = int(m.group(1))
+        if not low <= value <= high:
+            return "tap_thresh_%s %d not in [%d, %d]" % (axis, value, low, high)
+    return check
+
+
 def add_option(option):
     def edit(cfg):
         return cfg.replace("[adxl345_probe]\n", "[adxl345_probe]\n%s\n" % option)
@@ -257,6 +276,78 @@ def build_cases():
              ], cfg_edit=lambda c: add_option("log_homing_data: True")(c)
                 + HOMING_OVERRIDE,
              env={"ADXL_FAKE_SPI_LATENCY": "0.05"}),
+        # ADXL_TAP_CALIBRATE against a simulated end stop. Gravity on chip
+        # x; travel vibration peaks at 80 mm/s^2 per mm/s on chip y (4000
+        # at 50 mm/s), and the wall hits chip y with 20000. X homes to its
+        # minimum (0), so the wall is 0.5 mm (OVERSHOOT) inside it.
+        Case("tap_calibrate_x", xy,
+             "ADXL_TAP_CALIBRATE AXIS=X\nACCEPT\n_PRINT_STATUS\n_PRINT_HOMED\n"
+             "G28 X\n", [
+                 check_clean,
+                 expect("Push the toolhead by hand firmly against the X minimum",
+                        "ADXL_TAP_CALIBRATE X: 3 run(s) at 50 mm/s, accel 1500,"
+                        " 20 mm run-up",
+                        "chip x: gravity axis",
+                        "tap_axes=y tap_dur=",
+                        "Applied until the next restart",
+                        "tap_axes_x: y\n",
+                        "Data: /tmp/adxl_calibrate-x-",
+                        "HOMED=''"),
+                 # Between the travel peak (4000) and the hit (20000), at
+                 # most 1.75x the travel limit
+                 expect_recommended("x", 4300, 7600),
+                 expect_count("TEST activate_gcode\n", 2),
+                 expect_count("TEST deactivate_gcode\n", 2),
+                 # The next G28 X uses the new values
+                 expect("tap_axes=y (TAP_AXES=0x02)"),
+                 expect_not("Note: homing_retract_dist"),
+             ], cfg_edit=lambda c: c + PRINT_STATUS + PRINT_HOMED,
+             env={"ADXL_FAKE_GRAVITY_AXIS": "x", "ADXL_FAKE_WALL": "x<0.5"}),
+        # Y homes to its maximum (300). Faster: 8000 of travel vibration.
+        Case("tap_calibrate_y_fast", xy,
+             "ADXL_TAP_CALIBRATE AXIS=Y SPEED=100 DISTANCE=30 COUNT=1\n"
+             "ACCEPT\n", [
+                 check_clean,
+                 expect("Push the toolhead by hand firmly against the Y maximum",
+                        "1 run(s) at 100 mm/s, accel 1500, 30 mm run-up",
+                        "Note: [stepper_y] homing_speed is 20, but these are"
+                        " for 100 mm/s"),
+                 expect_recommended("y", 8000, 15000),
+             ], env={"ADXL_FAKE_GRAVITY_AXIS": "x",
+                     "ADXL_FAKE_WALL": "y>299.5"}),
+        Case("tap_calibrate_no_contact", xy,
+             "ADXL_TAP_CALIBRATE AXIS=X COUNT=1\nACCEPT\n_PRINT_STATUS\n", [
+                 check_clean,
+                 expect("No end-stop hit stood out", "Settings left unchanged",
+                        "STATUS x=11000 y=13000"),
+             ], cfg_edit=lambda c: c + PRINT_STATUS,
+             env={"ADXL_FAKE_GRAVITY_AXIS": "x", "ADXL_FAKE_WALL": "none"}),
+        Case("tap_calibrate_abort", xy,
+             "ADXL_TAP_CALIBRATE AXIS=X\nADXL_TAP_CALIBRATE AXIS=Y\nABORT\n"
+             "ACCEPT\n", [
+                 check_clean,
+                 expect("another command is waiting for ACCEPT",
+                        "ADXL_TAP_CALIBRATE X cancelled; nothing moved",
+                        'Unknown command:"ACCEPT"'),
+                 expect_not("TEST activate_gcode\n"),
+             ]),
+        Case("tap_calibrate_validation", xy,
+             "ADXL_TAP_CALIBRATE AXIS=Z\n"
+             "ADXL_TAP_CALIBRATE AXIS=X DISTANCE=300\n"
+             "ADXL_TAP_CALIBRATE AXIS=X SPEED=400\n"
+             "ADXL_TAP_CALIBRATE AXIS=X SPEED=300\nACCEPT\n_PRINT_ACCEL\n"
+             "_PRINT_HOMED\n", [
+                 check_clean,
+                 expect("AXIS must be X or Y",
+                        "DISTANCE=300.0 plus OVERSHOOT=0.5 is more than the"
+                        " 300.0 mm stepper_x can travel",
+                        "SPEED=400 is above max_velocity (300)",
+                        # 300^2 / (2 * 1500) = 30 mm to reach full speed
+                        "needs 30.0 mm to reach 300 mm/s; use DISTANCE=31",
+                        "ACCEL=3000", "HOMED=''"),
+                 expect_count("TEST deactivate_gcode\n", 1),
+             ], cfg_edit=lambda c: c + PRINT_ACCEL + PRINT_HOMED,
+             env={"ADXL_FAKE_GRAVITY_AXIS": "x", "ADXL_FAKE_WALL": "x<0.5"}),
         Case("z_probe", zp,
              "ADXL_PROBE_INSPECT\nG28\nPROBE\nG1 Z5\nPROBE_ACCURACY SAMPLES=2\n", [
                  check_clean,

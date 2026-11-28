@@ -58,6 +58,11 @@ against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
 - `tap_axes`/`tap_axes_<axis>` (chip axes, default `auto`) and
   `SET_ACCEL_PROBE TAP_AXES=`. `ADXL_TAP_TEST` and the status object
   report the resting reading and gravity axis.
+- `ADXL_TAP_CALIBRATE AXIS=X|Y [SPEED] [DISTANCE] [OVERSHOOT] [COUNT]`:
+  drives the toolhead into the end stop from a known distance, records
+  travel vibration and the hit, and recommends (and applies)
+  `tap_axes`, `tap_thresh` and `tap_dur` from a model of the chip's tap
+  detector.
 - `SET_ACCEL_PROBE AXIS=X|Y|Z` for live per-axis tuning.
 - `printer["adxl345_probe"]` status, with per-axis values.
 - `ADXL_TAP_TEST AXIS=...`: checks the wiring and thresholds with no motion.

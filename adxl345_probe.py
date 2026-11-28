@@ -5,8 +5,11 @@
 #
 # This work is licensed under CC BY-NC-SA 4.0
 # (http://creativecommons.org/licenses/by-nc-sa/4.0/).
+import bisect
 import datetime
 import logging
+import math
+import multiprocessing
 import os
 
 from . import probe, adxl345
@@ -42,6 +45,22 @@ ADXL345_REST_TIME = 0.1
 CLEAR_TAP_TRIES = 8
 LOGGER_STOP_TIMEOUT = 2.0
 
+# ADXL_TAP_CALIBRATE
+CAL_TAP_DURS = (0.005, 0.0075, 0.01, 0.015, 0.02)
+# How far the real end may be from where it's assumed to be. Enabling the
+# motors after the toolhead was pushed by hand lets each one snap to its
+# nearest full-step position, up to about 0.4 mm on 1.8 degree motors with
+# 20-tooth GT2 pulleys.
+CAL_POSITION_TOLERANCE = 0.5
+CAL_TIME_TOLERANCE = 0.005  # accelerometer timestamps vs. planned motion
+CAL_PRE_MOVE = 0.05  # samples just before the move count as travel
+CAL_SETTLE = 0.3  # pause between moves
+CAL_MIN_CRUISE = 1.0  # mm at full speed before the end, at least
+CAL_SAMPLE_TIMEOUT = 3.0
+CAL_MAX_COUNT = 10
+CAL_REC_FACTOR = 1.75  # recommend at most this times the travel limit
+CAL_NARROW_RATIO = 1.5
+
 
 def _reg_value(value, scale):
     return max(1, min(255, int(round(value / scale))))
@@ -65,6 +84,148 @@ def _parse_tap_axes(value, error):
 
 def _format_tap_axes(axes):
     return ",".join(CHIP_AXES[i] for i in sorted(axes))
+
+
+# Model of the ADXL345 single-tap detector, used by ADXL_TAP_CALIBRATE: a
+# tap fires when the largest enabled axis reading (gravity included) rises
+# above the threshold and falls back below it within tap_dur. It fires on
+# the falling edge. This follows the datasheet; it is a model, not the chip.
+def _first_tap(times, values, indexes, thresh, dur, end):
+    # indexes: increasing sample indexes to look at. Samples left out must
+    # be at or below thresh. Returns the index the tap fires at, or None.
+    since = last = None
+    for j in indexes:
+        if since is not None and j != last + 1:
+            # The reading dropped below at last + 1, a skipped sample
+            if times[last + 1] - since <= dur:
+                return last + 1
+            since = None
+        if values[j] > thresh:
+            if since is None:
+                since = times[j]
+            last = j
+        elif since is not None:
+            if times[j] - since <= dur:
+                return j
+            since = None
+    if since is not None and last + 1 < end and times[last + 1] - since <= dur:
+        return last + 1
+    return None
+
+
+def _calibration_axis_sets(gravity_axis, mapped):
+    axes = [i for i in range(3) if i in mapped and i != gravity_axis]
+    sets = [(i,) for i in axes]
+    for a in range(len(axes)):
+        for b in range(a + 1, len(axes)):
+            sets.append((axes[a], axes[b]))
+    if len(axes) == 3:
+        sets.append(tuple(axes))
+    return sets
+
+
+def analyze_tap_calibration(samples, axes_map, runs, gravity_axis,
+                            pref_axes, pref_dur, yield_cb=None):
+    """Find, for each tap_axes / tap_dur choice, the range of tap_thresh
+    that fires at the end-stop contact in every run, and not before.
+
+    samples: (time, x, y, z) in [adxl345] axes_map order, as Klipper logs
+    them. runs: dicts with print times "start" (move begins), "contact"
+    (toolhead reaches the assumed end), "end" (move ends past the end) and
+    "speed" in mm/s. Thresholds are in THRESH_TAP register steps.
+    """
+    times = [s[0] for s in samples]
+    # Tap detection works on the chip's own axes; undo axes_map. Only the
+    # size of each reading matters, so the sign can be ignored.
+    chip = {}
+    for k, (pos, _scale) in enumerate(axes_map):
+        chip.setdefault(pos, [abs(s[k + 1]) for s in samples])
+    result = {"runs": [], "axes": {}, "options": [], "gravity_axis": gravity_axis}
+    for run in runs:
+        margin = (CAL_POSITION_TOLERANCE / run["speed"]) + CAL_TIME_TOLERANCE
+        i_travel = bisect.bisect_left(times, run["start"] - CAL_PRE_MOVE)
+        i_ws = bisect.bisect_left(times, run["contact"] - margin)
+        i_we = bisect.bisect_right(times, run["end"] + CAL_TIME_TOLERANCE)
+        complete = (i_travel > 0 and i_we < len(times)
+                    and i_ws - i_travel > 10 and i_we - i_ws > 2)
+        result["runs"].append({"range": (i_travel, i_ws, i_we),
+                               "complete": complete})
+    if not all(r["complete"] for r in result["runs"]):
+        result["error"] = (
+            "accelerometer data is missing for part of the test, so nothing"
+            " can be recommended. Check klippy.log for ADXL345 errors.")
+        return result
+    for i in sorted(chip):
+        series = chip[i]
+        noise = max(max(series[a:b]) for a, b, _ in
+                    (r["range"] for r in result["runs"]))
+        impact = min(max(series[b:c]) for _, b, c in
+                     (r["range"] for r in result["runs"]))
+        result["axes"][i] = {"noise": noise, "impact": impact}
+    for axes in _calibration_axis_sets(gravity_axis, chip):
+        values = [max(v) for v in zip(*[chip[i] for i in axes])]
+        for dur in CAL_TAP_DURS:
+            lo = hi = None
+            for run in result["runs"]:
+                r_lo, r_hi = _calibration_range(
+                    times, values, run["range"], dur)
+                if r_hi is None:
+                    lo = hi = None
+                    break
+                lo = r_lo if lo is None else max(lo, r_lo)
+                hi = r_hi if hi is None else min(hi, r_hi)
+            if lo is not None and lo <= hi:
+                result["options"].append(
+                    {"axes": axes, "dur": dur, "lo": lo, "hi": hi})
+            if yield_cb is not None:
+                yield_cb()
+    if not result["options"]:
+        return result
+    pref = tuple(sorted(pref_axes))
+
+    # Widest range first. On a tie, fewer axes (less vibration to pick up),
+    # then the current settings.
+    def rank(opt):
+        return (opt["hi"] / float(opt["lo"]), -len(opt["axes"]),
+                opt["axes"] == pref, -abs(opt["dur"] - pref_dur))
+    best = max(result["options"], key=rank)
+    rec = int(round(min(CAL_REC_FACTOR * best["lo"],
+                        math.sqrt(best["lo"] * best["hi"]))))
+    best["rec"] = max(best["lo"], min(best["hi"], rec))
+    result["best"] = best
+    return result
+
+
+def _calibration_range(times, values, rng, dur):
+    # Register range [lo, hi] that doesn't fire during travel but fires in
+    # the contact window, for one run. hi is None if there is none.
+    i_travel, i_ws, i_we = rng
+    noise = max(values[i_travel:i_ws])
+    top = max(1, min(255, int(math.ceil(noise / TAP_SCALE))))
+    # At or above top nothing in travel crosses the threshold. Below that,
+    # a threshold still holds if every crossing lasts longer than tap_dur.
+    # Look no further than half of top: lower values would only be safe by
+    # luck of timing.
+    floor = max(1, (top + 1) // 2)
+    floor_value = (floor - 1) * TAP_SCALE
+    cand = [j for j in range(i_travel, i_ws) if values[j] > floor_value]
+    lo = top
+    while lo > floor and _first_tap(times, values, cand,
+                                    (lo - 1) * TAP_SCALE, dur, i_ws) is None:
+        lo -= 1
+    # Look back far enough to catch a crossing that starts just before the
+    # window
+    back = max(i_travel, i_ws - int(dur * 4000.0) - 2)
+    hi = None
+    r = lo
+    while r <= 255:
+        hit = _first_tap(times, values, range(back, i_we), r * TAP_SCALE,
+                         dur, i_we)
+        if hit is None or hit < i_ws:
+            break
+        hi = r
+        r += 1
+    return lo, hi
 
 
 # Per-axis endstop. Each homing rail gets its own instance, so Klipper's
@@ -311,6 +472,11 @@ class ADXL345Probe:
             "ADXL_TAP_TEST", self.cmd_ADXL_TAP_TEST,
             desc=self.cmd_ADXL_TAP_TEST_help,
         )
+        self.gcode.register_command(
+            "ADXL_TAP_CALIBRATE", self.cmd_ADXL_TAP_CALIBRATE,
+            desc=self.cmd_ADXL_TAP_CALIBRATE_help,
+        )
+        self._cal = None
         self.endstops = {}
         if self.enable_x_homing:
             self.endstops["x"] = ADXL345Endstop(self, "x", config)
@@ -403,10 +569,7 @@ class ADXL345Probe:
         # Chip axes (indexes) used for this endstop's tap detection
         if endstop.tap_axes is not None:
             return set(endstop.tap_axes)
-        axes = {0, 1, 2}
-        if endstop.axis in "xy" and self.vertical_axis is not None:
-            axes.discard(self.vertical_axis)
-        return axes
+        return self._tap_axes_auto(endstop.axis)
 
     def _gravity_warning(self, endstop, axes):
         # X/Y homing on an axis that already sits near the threshold at rest
@@ -687,6 +850,331 @@ class ADXL345Probe:
             msg += (". No taps: tap harder, or lower the threshold with"
                     " SET_ACCEL_PROBE AXIS=%s TAP_THRESH=..." % endstop.axis.upper())
         gcmd.respond_info(msg)
+
+    cmd_ADXL_TAP_CALIBRATE_help = (
+        "Measure travel vibration and the end-stop hit for X or Y homing,"
+        " and recommend tap settings AXIS=X|Y [SPEED=50] [DISTANCE=20]"
+        " [OVERSHOOT=0.5] [COUNT=3]"
+    )
+
+    def cmd_ADXL_TAP_CALIBRATE(self, gcmd):
+        axis = gcmd.get("AXIS").strip().lower()
+        if axis not in ("x", "y"):
+            raise gcmd.error("ADXL_TAP_CALIBRATE: AXIS must be X or Y")
+        endstop = self._lookup_axis(gcmd, axis)
+        speed = gcmd.get_float("SPEED", 50.0, minval=10.0, maxval=500.0)
+        distance = gcmd.get_float("DISTANCE", 20.0, minval=20.0, maxval=600.0)
+        overshoot = gcmd.get_float("OVERSHOOT", 0.5, minval=0.2, maxval=3.0)
+        count = gcmd.get_int("COUNT", 3, minval=1, maxval=CAL_MAX_COUNT)
+        toolhead = self.printer.lookup_object("toolhead")
+        kin = toolhead.get_kinematics()
+        rails = getattr(kin, "rails", None)
+        index = "xy".index(axis)
+        if not rails or len(rails) <= index:
+            raise gcmd.error(
+                "ADXL_TAP_CALIBRATE: these kinematics have no %s rail"
+                % (axis.upper(),))
+        rail = rails[index]
+        stepper_names = [s.get_name() for s in endstop.get_steppers()]
+        if rail.get_name() not in stepper_names:
+            raise gcmd.error(
+                "ADXL_TAP_CALIBRATE: [%s] doesn't home on this probe; set"
+                " endstop_pin: adxl_probe_%s:virtual_endstop"
+                % (rail.get_name(), axis))
+        hinfo = rail.get_homing_info()
+        pos_min, pos_max = rail.get_range()
+        sign = 1.0 if hinfo.positive_dir else -1.0
+        room = (hinfo.position_endstop - pos_min if hinfo.positive_dir
+                else pos_max - hinfo.position_endstop)
+        if distance + overshoot > room:
+            raise gcmd.error(
+                "ADXL_TAP_CALIBRATE: DISTANCE=%.1f plus OVERSHOOT=%.1f is more"
+                " than the %.1f mm %s can travel from its end stop"
+                % (distance, overshoot, room, rail.get_name()))
+        max_velocity = toolhead.get_max_velocity()[0]
+        if speed > max_velocity:
+            raise gcmd.error(
+                "ADXL_TAP_CALIBRATE: SPEED=%.0f is above max_velocity (%.0f)"
+                % (speed, max_velocity))
+        print_stats = self.printer.lookup_object("print_stats", None)
+        if print_stats is not None:
+            state = print_stats.get_status(
+                self.printer.get_reactor().monotonic())["state"]
+            if state in ("printing", "paused"):
+                raise gcmd.error("ADXL_TAP_CALIBRATE: not while %s" % (state,))
+        # ACCEPT/ABORT are shared with Klipper's manual probe and bed screw
+        # helpers, so only one of them can be waiting at a time
+        try:
+            self.gcode.register_command(
+                "ACCEPT", self.cmd_CAL_ACCEPT, desc="Start ADXL_TAP_CALIBRATE")
+        except self.printer.config_error:
+            raise gcmd.error(
+                "ADXL_TAP_CALIBRATE: another command is waiting for ACCEPT;"
+                " finish it or ABORT it first")
+        try:
+            self.gcode.register_command(
+                "ABORT", self.cmd_CAL_ABORT, desc="Cancel ADXL_TAP_CALIBRATE")
+        except self.printer.config_error:
+            self.gcode.register_command("ACCEPT", None)
+            raise gcmd.error(
+                "ADXL_TAP_CALIBRATE: another command is waiting for ABORT;"
+                " finish it first")
+        self._cal = {
+            "endstop": endstop, "axis": axis, "index": index, "rail": rail,
+            "speed": speed, "distance": distance, "overshoot": overshoot,
+            "count": count, "sign": sign, "hinfo": hinfo,
+        }
+        self.gcode.run_script_from_command("M84")
+        end_name = "maximum" if hinfo.positive_dir else "minimum"
+        gcmd.respond_info(
+            "ADXL_TAP_CALIBRATE %s: motors are off and nothing is homed.\n"
+            "Push the toolhead by hand firmly against the %s %s end, where"
+            " G28 %s stops (position_endstop %.1f). Make sure the nozzle is"
+            " clear of the bed, then let go.\n"
+            "Run ACCEPT to start, or ABORT to cancel.\n"
+            "ACCEPT moves %s: %d time(s) %.0f mm away and back into the end at"
+            " %.0f mm/s, pushing %.1f mm past where you left it. Keep a hand"
+            " on the emergency stop."
+            % (axis.upper(), axis.upper(), end_name, axis.upper(),
+               hinfo.position_endstop, axis.upper(), count, distance, speed,
+               overshoot))
+
+    def _cal_unregister(self):
+        self.gcode.register_command("ACCEPT", None)
+        self.gcode.register_command("ABORT", None)
+        cal, self._cal = self._cal, None
+        return cal
+
+    def cmd_CAL_ABORT(self, gcmd):
+        cal = self._cal_unregister()
+        gcmd.respond_info("ADXL_TAP_CALIBRATE %s cancelled; nothing moved."
+                          % (cal["axis"].upper(),))
+
+    def cmd_CAL_ACCEPT(self, gcmd):
+        cal = self._cal_unregister()
+        runs, samples, accel = self._run_calibration(cal)
+        endstop = cal["endstop"]
+        reactor = self.printer.get_reactor()
+        result = analyze_tap_calibration(
+            samples, self.adxl345.axes_map, runs, self.vertical_axis,
+            self._tap_axes(endstop), endstop.tap_dur,
+            yield_cb=lambda: reactor.pause(reactor.monotonic() + 0.001))
+        filename = self._write_calibration_csv(cal, runs, samples, accel)
+        gcmd.respond_info(self._calibration_report(cal, result, accel,
+                                                   filename))
+
+    def _run_calibration(self, cal):
+        toolhead = self.printer.lookup_object("toolhead")
+        endstop, index = cal["endstop"], cal["index"]
+        speed, sign = cal["speed"], cal["sign"]
+        end = cal["hinfo"].position_endstop
+        # Klipper thinks the toolhead sits OVERSHOOT short of the end, so
+        # moving to position_endstop pushes that far past where it really
+        # is, and every move stays inside the axis limits
+        contact = end - sign * cal["overshoot"]
+        start = contact - sign * cal["distance"]
+        pos = toolhead.get_position()
+        pos[index] = contact
+        toolhead.set_position(pos, homing_axes=cal["axis"])
+        runs = []
+        aclient = None
+        finished = fans_off = False
+        try:
+            stepper_names = [s.get_name() for s in endstop.get_steppers()]
+            self.stepper_enable.set_motors_enable(stepper_names, True)
+            toolhead.dwell(max(self.stepper_enable_dwell_time, CAL_SETTLE))
+            endstop.activate_gcode.run_gcode_from_command()
+            if not self._in_multi_probe:
+                self.control_fans(disable=True)
+                fans_off = True
+            # activate_gcode may set the homing acceleration; use it, as a
+            # real homing move would
+            accel = toolhead.get_max_velocity()[1]
+            runup = speed * speed / (2.0 * accel)
+            if cal["distance"] < runup + CAL_MIN_CRUISE:
+                raise self.printer.command_error(
+                    "ADXL_TAP_CALIBRATE: at accel %.0f the toolhead needs %.1f"
+                    " mm to reach %.0f mm/s; use DISTANCE=%.0f or more"
+                    % (accel, runup, speed,
+                       math.ceil(runup + CAL_MIN_CRUISE)))
+            # Decelerate within the last part of the overshoot, so the
+            # toolhead reaches the end at full speed as when homing.
+            # minimum_cruise_ratio limits how fast a short move can slow
+            # down, so allow for it.
+            mcr = getattr(toolhead, "min_cruise_ratio", 0.5)
+            stop_accel = (2.0 * speed * speed
+                          / (cal["overshoot"] * max(0.05, 1.0 - mcr)))
+            move_time = speed / accel + (cal["distance"] - runup) / speed
+            aclient = self.adxl345.start_internal_client()
+            for _ in range(cal["count"]):
+                run = {"speed": speed}
+                away = list(pos)
+                away[index] = start
+                toolhead.move(away, speed)
+                toolhead.dwell(CAL_SETTLE)
+                target = list(pos)
+                target[index] = contact
+                toolhead.move(target, speed)
+                toolhead.register_lookahead_callback(
+                    lambda t, run=run: run.update(
+                        contact=t, start=t - move_time))
+                toolhead.set_max_velocities(None, stop_accel, None, None)
+                try:
+                    target = list(pos)
+                    target[index] = end
+                    toolhead.move(target, speed)
+                    toolhead.register_lookahead_callback(
+                        lambda t, run=run: run.update(end=t))
+                finally:
+                    toolhead.set_max_velocities(None, accel, None, None)
+                toolhead.dwell(CAL_SETTLE)
+                runs.append(run)
+            toolhead.wait_moves()
+            self._wait_for_samples(aclient, runs[-1]["end"] + CAL_SETTLE / 2)
+            # get_samples() only returns samples up to the time
+            # finish_measurements() records
+            aclient.finish_measurements()
+            finished = True
+            samples = list(aclient.get_samples())
+        finally:
+            if aclient is not None:
+                if not finished:
+                    aclient.finish_measurements()
+                self._wait_for_logger_stop(aclient)
+            try:
+                endstop.deactivate_gcode.run_gcode_from_command()
+            finally:
+                if fans_off:
+                    self.control_fans(disable=False)
+                # The position Klipper has is made up; don't keep it
+                self.gcode.run_script_from_command("M84")
+        return runs, samples, accel
+
+    def _wait_for_samples(self, aclient, print_time):
+        # Accelerometer data arrives in batches, a little behind the motion
+        reactor = self.printer.get_reactor()
+        deadline = reactor.monotonic() + CAL_SAMPLE_TIMEOUT
+        while True:
+            msgs = aclient.msgs
+            if msgs and msgs[-1]["data"] and msgs[-1]["data"][-1][0] >= print_time:
+                return
+            now = reactor.monotonic()
+            if now >= deadline or self.printer.is_shutdown():
+                logging.warning("adxl345_probe: accelerometer data late")
+                return
+            reactor.pause(now + 0.05)
+
+    def _write_calibration_csv(self, cal, runs, samples, accel):
+        now = datetime.datetime.now()
+        filename = os.path.join("/tmp", "adxl_calibrate-%s-%s.csv" % (
+            cal["axis"], now.strftime("%Y%m%d_%H%M%S")))
+        header = ["# ADXL_TAP_CALIBRATE axis=%s speed=%.1f distance=%.1f"
+                  " overshoot=%.2f accel=%.0f" % (
+                      cal["axis"], cal["speed"], cal["distance"],
+                      cal["overshoot"], accel)]
+        for n, run in enumerate(runs):
+            header.append("# run %d: start=%.6f contact=%.6f end=%.6f" % (
+                n + 1, run["start"], run["contact"], run["end"]))
+        header.append("#time,accel_x,accel_y,accel_z")
+
+        def write_impl():
+            try:
+                os.nice(20)
+            except Exception:
+                pass
+            with open(filename, "w") as f:
+                f.write("\n".join(header) + "\n")
+                for s in samples:
+                    f.write("%.6f,%.6f,%.6f,%.6f\n" % tuple(s[:4]))
+        proc = multiprocessing.Process(target=write_impl)
+        proc.daemon = True
+        proc.start()
+        return filename
+
+    def _calibration_report(self, cal, result, accel, filename):
+        endstop, axis = cal["endstop"], cal["axis"]
+        name = axis.upper()
+        lines = ["ADXL_TAP_CALIBRATE %s: %d run(s) at %.0f mm/s, accel %.0f,"
+                 " %.0f mm run-up" % (name, cal["count"], cal["speed"],
+                                      accel, cal["distance"])]
+        if "error" in result:
+            lines.append("  " + result["error"])
+            lines.append("Data: %s" % (filename,))
+            return "\n".join(lines)
+        for i in sorted(result["axes"]):
+            a = result["axes"][i]
+            if i == result["gravity_axis"]:
+                lines.append("  chip %s: gravity axis, not used for X/Y homing"
+                             % (CHIP_AXES[i],))
+                continue
+            lines.append("  chip %s: travel peak %6.0f, weakest end-stop hit"
+                         " %6.0f mm/s^2" % (CHIP_AXES[i], a["noise"],
+                                            a["impact"]))
+        best = result.get("best")
+        if best is None:
+            used = [a for i, a in result["axes"].items()
+                    if i != result["gravity_axis"]]
+            noise = max(a["noise"] for a in used) if used else 0.0
+            impact = max(a["impact"] for a in used) if used else 0.0
+            if impact < 1.2 * noise:
+                lines.append(
+                    "  No end-stop hit stood out from the travel vibration."
+                    " Make sure the toolhead was pressed against the end"
+                    " before ACCEPT; if it was, try OVERSHOOT=1.")
+            else:
+                lines.append(
+                    "  No threshold catches the hit without also firing"
+                    " during travel. Try a lower SPEED or homing"
+                    " acceleration, and check the toolboard is mounted"
+                    " rigidly.")
+            lines.append("  Settings left unchanged.")
+            lines.append("Data: %s" % (filename,))
+            return "\n".join(lines)
+        lo, hi, rec = best["lo"], best["hi"], best["rec"]
+        thresh = int(round(rec * TAP_SCALE))
+        axes_str = _format_tap_axes(best["axes"])
+        lines.append("  tap_axes=%s tap_dur=%.4f works from %.0f to %.0f"
+                     " mm/s^2 (%.1fx)" % (axes_str, best["dur"],
+                                          lo * TAP_SCALE, hi * TAP_SCALE,
+                                          hi / float(lo)))
+        if hi / float(lo) < CAL_NARROW_RATIO:
+            lines.append("  That range is narrow: expect occasional early"
+                         " stops or hard hits. A lower SPEED or homing"
+                         " acceleration may widen it.")
+        lines.append("  Recommended: tap_thresh_%s %d (%.1fx the lowest value"
+                     " that held during travel, %.1fx below the highest that"
+                     " caught every hit)"
+                     % (axis, thresh, rec / float(lo), hi / float(rec)))
+        hinfo = cal["hinfo"]
+        if abs(hinfo.speed - cal["speed"]) > 0.5:
+            lines.append("  Note: [%s] homing_speed is %.0f, but these are"
+                         " for %.0f mm/s. Use the same speed for both."
+                         % (cal["rail"].get_name(), hinfo.speed, cal["speed"]))
+        if hinfo.retract_dist:
+            lines.append("  Note: homing_retract_dist is set, so Klipper homes"
+                         " a second time at %.0f mm/s. Check that speed too,"
+                         " or set homing_retract_dist: 0."
+                         % (hinfo.second_homing_speed,))
+        auto_axes = self._tap_axes_auto(axis)
+        endstop.tap_thresh = float(thresh)
+        endstop.tap_dur = best["dur"]
+        endstop.tap_axes = (None if set(best["axes"]) == auto_axes
+                            else set(best["axes"]))
+        lines.append("Applied until the next restart. To keep it, put this in"
+                     " [adxl345_probe]:")
+        if endstop.tap_axes is not None:
+            lines.append("  tap_axes_%s: %s" % (axis, axes_str))
+        lines.append("  tap_thresh_%s: %d" % (axis, thresh))
+        lines.append("  tap_dur_%s: %s" % (axis, ("%.4f" % best["dur"])
+                                         .rstrip("0")))
+        lines.append("Data: %s" % (filename,))
+        return "\n".join(lines)
+
+    def _tap_axes_auto(self, axis):
+        axes = {0, 1, 2}
+        if axis in "xy" and self.vertical_axis is not None:
+            axes.discard(self.vertical_axis)
+        return axes
 
     def _describe_static(self):
         if self.static_accel is None:

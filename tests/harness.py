@@ -31,7 +31,15 @@
 #                            time, so a longer read is what lets Klipper's
 #                            bulk-sensor timer fire while reads are in
 #                            flight, as it does on a printer.
-import logging, os, runpy, sys
+#   ADXL_FAKE_WALL=x<0.5     Simulate an end stop, for ADXL_TAP_CALIBRATE:
+#                            measurements are made up from the toolhead's
+#                            planned motion. Travel shakes chip y and z in
+#                            proportion to speed (ADXL_FAKE_NOISE per
+#                            mm/s, default 80), and crossing the wall (here
+#                            x below 0.5) hits chip y with a 4 ms pulse of
+#                            ADXL_FAKE_IMPACT mm/s^2 (default 20000).
+#   ADXL_FAKE_WALL=none      The same vibration with no wall to hit.
+import logging, math, os, runpy, sys
 
 klippy_dir = os.path.abspath(sys.argv[1])
 sys.argv = [os.path.join(klippy_dir, "klippy.py")] + sys.argv[2:]
@@ -105,12 +113,78 @@ def fake_finish_measurements(self):
     logging.info("ADXL345 finished '%s' measurements", self.name)
 
 
+WALL = os.environ.get("ADXL_FAKE_WALL")
+NOISE = float(os.environ.get("ADXL_FAKE_NOISE", "80"))
+IMPACT = float(os.environ.get("ADXL_FAKE_IMPACT", "20000"))
+SAMPLE_RATE = 3200.0
+
+
 def fake_process_batch(self, eventtime):
     if id(self) not in measuring:
         return {}
-    print_time = self.mcu.estimated_print_time(eventtime)
+    if WALL:
+        # Batch mode runs moves far ahead of real time. Report data up to
+        # the end of the planned motion; the samples themselves come from
+        # fake_get_samples.
+        print_time = self.printer.lookup_object("toolhead").print_time
+    else:
+        print_time = self.mcu.estimated_print_time(eventtime)
     return {"data": [(print_time, 0.0, 0.0, adxl345.FREEFALL_ACCEL)],
             "errors": 0, "overflows": 0}
+
+
+def parse_wall():
+    if WALL == "none":
+        return None
+    op = "<" if "<" in WALL else ">"
+    axis, coord = WALL.split(op)
+    return "xyz".index(axis.strip()), op, float(coord)
+
+
+def fake_get_samples(self):
+    # Accelerometer readings made up from the toolhead's trapq
+    import chelper
+    toolhead = self.printer.lookup_object("toolhead")
+    ffi_main, ffi_lib = chelper.get_ffi()
+    data = ffi_main.new("struct pull_move[1]")
+    wall = parse_wall()
+    gravity = [0.0, 0.0, 0.0]
+    gravity[gravity_axis] = adxl345.FREEFALL_ACCEL
+    samples = []
+    hit_time = None
+    touching = False
+    t = self.request_start_time
+    while t <= self.request_end_time:
+        pos, vel = None, 0.0
+        if ffi_lib.trapq_extract_old(toolhead.get_trapq(), data, 1, 0., t):
+            m = data[0]
+            rel = t - m.print_time
+            mt = max(0., min(m.move_t, rel))
+            dist = (m.start_v + .5 * m.accel * mt) * mt
+            pos = (m.start_x + m.x_r * dist, m.start_y + m.y_r * dist)
+            if 0. <= rel <= m.move_t:
+                vel = m.start_v + m.accel * mt
+        acc = list(gravity)
+        phase = 2. * math.pi * 190. * t
+        acc[1] += NOISE * abs(vel) * math.sin(phase)
+        acc[2] += 0.3 * NOISE * abs(vel) * math.cos(phase)
+        if wall is not None and pos is not None:
+            axis, op, coord = wall
+            now_touching = (pos[axis] < coord if op == "<"
+                            else pos[axis] > coord)
+            if now_touching and not touching:
+                hit_time = t
+            touching = now_touching
+        if hit_time is not None:
+            since = t - hit_time
+            if since < 0.002:
+                acc[1] += IMPACT
+            elif since < 0.004:
+                acc[1] -= 0.6 * IMPACT
+        samples.append(adxl345.Accel_Measurement(t, acc[0], acc[1], acc[2]))
+        t += 1. / SAMPLE_RATE
+    self.samples = samples
+    return samples
 
 
 adxl345.ADXL345.read_reg = fake_read_reg
@@ -118,5 +192,7 @@ adxl345.ADXL345.set_reg = fake_set_reg
 adxl345.ADXL345._start_measurements = fake_start_measurements
 adxl345.ADXL345._finish_measurements = fake_finish_measurements
 adxl345.ADXL345._process_batch = fake_process_batch
+if WALL:
+    adxl345.AccelQueryHelper.get_samples = fake_get_samples
 
 runpy.run_path(sys.argv[0], run_name="__main__")

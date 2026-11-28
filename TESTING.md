@@ -114,7 +114,52 @@ values.
 ## Phase 3: find the threshold window, per axis
 
 You want a threshold that ignores travel vibration but catches every
-contact. Find the low edge and stay well above it.
+contact. Both change with speed, so tune at the `homing_speed` you will
+actually use. A threshold found at 20 mm/s won't hold at 100.
+
+### With ADXL_TAP_CALIBRATE (recommended)
+
+This drives the toolhead into the end stop on purpose, a known distance
+and a little past, and records what the accelerometer sees. Stand by the
+emergency stop.
+
+1. Pick the speed. Start lower than your target, for example
+   `SPEED=50`, then go up in steps (50, 75, 100) once each step works.
+   A miss at speed hits harder.
+2. Run `ADXL_TAP_CALIBRATE AXIS=X SPEED=50`. The motors turn off.
+3. Push the toolhead by hand firmly against the X end stop (the end
+   `G28 X` homes to). Check the nozzle is clear of the bed. Let go, and
+   don't move anything else before the next step.
+4. Run `ACCEPT`. The toolhead moves 20 mm away and back into the end,
+   three times, pushing about 0.5 mm past it each time. Expect a knock at
+   each hit.
+5. Read the report:
+
+   ```
+   ADXL_TAP_CALIBRATE X: 3 run(s) at 50 mm/s, accel 1500, 20 mm run-up
+     chip x: gravity axis, not used for X/Y homing
+     chip y: travel peak   4000, weakest end-stop hit  19066 mm/s^2
+     chip z: travel peak   1200, weakest end-stop hit   1200 mm/s^2
+     tap_axes=y tap_dur=0.0100 works from 4290 to 19000 mm/s^2 (4.4x)
+     Recommended: tap_thresh_x 7355 (...)
+   Applied until the next restart. To keep it, put this in [adxl345_probe]:
+     tap_axes_x: y
+     tap_thresh_x: 7355
+     tap_dur_x: 0.01
+   ```
+
+   The wider the range (the `4.4x`), the more margin you have. Under
+   1.5x is flagged as narrow: lower the speed or the homing acceleration.
+6. The new values are already active. Set `homing_speed` to the speed you
+   calibrated at, then home that axis a few times from mid-travel
+   (phase 2 table) to confirm it on the machine.
+7. Repeat for Y, then copy the lines into `printer.cfg`.
+
+If it reports `No end-stop hit stood out`, the toolhead didn't clearly
+reach the end: push it firmly before `ACCEPT`, or add `OVERSHOOT=1`.
+Nothing is changed in that case.
+
+### By hand, from homing logs
 
 1. **Measure.** Set `log_homing_data: True` and restart. Run `G28 X` with a
    threshold that works. A CSV is written to
