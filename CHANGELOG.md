@@ -64,6 +64,10 @@ against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
   recommends (and applies) `tap_axes`, `tap_thresh` and `tap_dur` from a
   model of the chip's tap detector. Speed and start points come from the
   printer's `homing_speed`, `max_velocity` and axis limits.
+- `ADXL_MEASURE_TRAVEL AXIS=X|Y [SPEED] [COUNT]`: homes the axis, drives
+  to the far end with tap detection armed, and reports the real travel and
+  a `position_min`/`position_max` to set. It never moves past the
+  configured limits.
 - `SET_ACCEL_PROBE AXIS=X|Y|Z` for live per-axis tuning.
 - `printer["adxl345_probe"]` status, with per-axis values.
 - `ADXL_TAP_TEST AXIS=...`: checks the wiring and thresholds with no motion.

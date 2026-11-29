@@ -38,6 +38,10 @@
 #                            mm/s, default 80), and crossing the wall (here
 #                            x below 0.5) hits chip y with a 4 ms pulse of
 #                            ADXL_FAKE_IMPACT mm/s^2 (default 20000).
+#                            Several walls can be given, comma separated
+#                            ("x<0.5,x>280"). Homing moves on X/Y also
+#                            stop where the toolhead first crosses a wall,
+#                            and report no trigger if it never does.
 #   ADXL_FAKE_WALL=none      The same vibration with no wall to hit.
 import logging, math, os, runpy, sys
 
@@ -152,48 +156,65 @@ def fake_process_batch(self, eventtime):
             "errors": 0, "overflows": 0}
 
 
-def parse_wall():
-    if WALL == "none":
-        return None
-    op = "<" if "<" in WALL else ">"
-    axis, coord = WALL.split(op)
-    return "xyz".index(axis.strip()), op, float(coord)
+def parse_walls():
+    if not WALL or WALL == "none":
+        return []
+    walls = []
+    for w in WALL.split(","):
+        op = "<" if "<" in w else ">"
+        axis, coord = w.split(op)
+        walls.append(("xyz".index(axis.strip()), op, float(coord)))
+    return walls
+
+
+def planned_motion(toolhead, t):
+    # Toolhead (x, y) and speed at print time t, from the trapq history
+    import chelper
+    ffi_main, ffi_lib = chelper.get_ffi()
+    data = ffi_main.new("struct pull_move[1]")
+    if not ffi_lib.trapq_extract_old(toolhead.get_trapq(), data, 1, 0., t):
+        return None, 0.0
+    m = data[0]
+    rel = t - m.print_time
+    mt = max(0., min(m.move_t, rel))
+    dist = (m.start_v + .5 * m.accel * mt) * mt
+    pos = (m.start_x + m.x_r * dist, m.start_y + m.y_r * dist)
+    vel = m.start_v + m.accel * mt if 0. <= rel <= m.move_t else 0.0
+    return pos, vel
+
+
+class WallTracker:
+    # Reports the moments the toolhead first crosses into a wall
+    def __init__(self):
+        self.walls = parse_walls()
+        self.touching = [False] * len(self.walls)
+
+    def update(self, pos):
+        hit = False
+        for i, (axis, op, coord) in enumerate(self.walls):
+            now = pos[axis] < coord if op == "<" else pos[axis] > coord
+            hit = hit or (now and not self.touching[i])
+            self.touching[i] = now
+        return hit
 
 
 def fake_get_samples(self):
     # Accelerometer readings made up from the toolhead's trapq
-    import chelper
     toolhead = self.printer.lookup_object("toolhead")
-    ffi_main, ffi_lib = chelper.get_ffi()
-    data = ffi_main.new("struct pull_move[1]")
-    wall = parse_wall()
+    walls = WallTracker()
     gravity = [0.0, 0.0, 0.0]
     gravity[gravity_axis] = adxl345.FREEFALL_ACCEL
     samples = []
     hit_time = None
-    touching = False
     t = self.request_start_time
     while t <= self.request_end_time:
-        pos, vel = None, 0.0
-        if ffi_lib.trapq_extract_old(toolhead.get_trapq(), data, 1, 0., t):
-            m = data[0]
-            rel = t - m.print_time
-            mt = max(0., min(m.move_t, rel))
-            dist = (m.start_v + .5 * m.accel * mt) * mt
-            pos = (m.start_x + m.x_r * dist, m.start_y + m.y_r * dist)
-            if 0. <= rel <= m.move_t:
-                vel = m.start_v + m.accel * mt
+        pos, vel = planned_motion(toolhead, t)
         acc = list(gravity)
         phase = 2. * math.pi * 190. * t
         acc[1] += NOISE * abs(vel) * math.sin(phase)
         acc[2] += 0.3 * NOISE * abs(vel) * math.cos(phase)
-        if wall is not None and pos is not None:
-            axis, op, coord = wall
-            now_touching = (pos[axis] < coord if op == "<"
-                            else pos[axis] > coord)
-            if now_touching and not touching:
-                hit_time = t
-            touching = now_touching
+        if pos is not None and walls.update(pos):
+            hit_time = t
         if hit_time is not None:
             since = t - hit_time
             if since < 0.002:
@@ -211,8 +232,42 @@ adxl345.ADXL345.set_reg = fake_set_reg
 adxl345.ADXL345._start_measurements = fake_start_measurements
 adxl345.ADXL345._finish_measurements = fake_finish_measurements
 adxl345.ADXL345._process_batch = fake_process_batch
+import mcu as mcu_module  # noqa: E402
+orig_home_start = mcu_module.MCU_endstop.home_start
+orig_home_wait = mcu_module.MCU_endstop.home_wait
+
+
+def is_xy_endstop(endstop):
+    return any(s.get_name() in ("stepper_x", "stepper_y")
+               for s in endstop.get_steppers())
+
+
+def fake_home_start(self, print_time, *args, **kwargs):
+    self._fake_home_start = print_time
+    return orig_home_start(self, print_time, *args, **kwargs)
+
+
+def fake_home_wait(self, home_end_time):
+    # Batch mode reports every homing move as triggered at its very end.
+    # Trigger where the planned motion first crosses a wall instead.
+    res = orig_home_wait(self, home_end_time)
+    if res <= 0. or not is_xy_endstop(self):
+        return res
+    toolhead = self._mcu.get_printer().lookup_object("toolhead")
+    walls = WallTracker()
+    t = self._fake_home_start
+    while t <= home_end_time:
+        pos, vel = planned_motion(toolhead, t)
+        if pos is not None and walls.update(pos) and t > self._fake_home_start:
+            return t
+        t += 1. / SAMPLE_RATE
+    return 0.
+
+
 if WALL:
     adxl345.AccelQueryHelper.get_samples = fake_get_samples
+    mcu_module.MCU_endstop.home_start = fake_home_start
+    mcu_module.MCU_endstop.home_wait = fake_home_wait
     # fake_get_samples reads the whole test back from the trapq history,
     # which Klipper normally trims to the last 30 s
     import extras.motion_queuing as motion_queuing

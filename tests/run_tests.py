@@ -377,6 +377,61 @@ def build_cases():
                  expect_count("TEST deactivate_gcode\n", 2),
              ], cfg_edit=lambda c: c + PRINT_ACCEL + PRINT_HOMED,
              env={"ADXL_FAKE_GRAVITY_AXIS": "x", "ADXL_FAKE_WALL": "x<1"}),
+        # ADXL_MEASURE_TRAVEL: X homes to its minimum (0), and the far end
+        # is a wall at 280, 20 mm short of position_max 300
+        Case("measure_travel_x", xy, "ADXL_MEASURE_TRAVEL AXIS=X COUNT=2\n"
+             "_PRINT_HOMED\n", [
+                 check_clean,
+                 expect("ADXL_MEASURE_TRAVEL X: homed to 0.000"
+                        " (position_endstop), then moved toward the maximum"
+                        " end at 20 mm/s",
+                        "  run 1: hit at 280.0",
+                        "  run 2: hit at 280.0",
+                        "Travel: 280.0",
+                        "[stepper_x] position_max 300.000 allows 300.0 mm,"
+                        " 20.0 mm more than the axis travels.",
+                        "Suggested: position_max: 278.0",
+                        "HOMED='x'"),
+                 expect_count("adxl345_probe: arming x", 4),
+                 expect_count("TEST deactivate_gcode\n", 4),
+                 expect_not("Warning:"),
+             ], cfg_edit=lambda c: c + PRINT_HOMED,
+             env={"ADXL_FAKE_WALL": "x<0.5,x>280"}),
+        # Y homes to its maximum (300); the far end is a wall at 12.5
+        Case("measure_travel_y", xy, "ADXL_MEASURE_TRAVEL AXIS=Y\n", [
+            check_clean,
+            expect("moved toward the minimum end at 20 mm/s",
+                   "  run 1: hit at 12.",
+                   "Travel: 287.",
+                   "[stepper_y] position_min 0.000 allows 300.0 mm,",
+                   "Suggested: position_min: 14."),
+        ], env={"ADXL_FAKE_WALL": "y>299.5,y<12.5"}),
+        Case("measure_travel_no_hit", xy,
+             "ADXL_MEASURE_TRAVEL AXIS=X COUNT=3\n", [
+                 check_clean,
+                 expect("  run 1: no hit before position_max 300.000",
+                        "No hit before position_max: X travels at least"
+                        " 300.0 mm. Nothing past [stepper_x] position_max"
+                        " was tried"),
+                 expect_not("run 2:", "Suggested:"),
+                 expect_count("adxl345_probe: arming x", 2),
+             ], env={"ADXL_FAKE_WALL": "x<0.5"}),
+        # A wall 30 mm out looks like an axis far shorter than configured
+        Case("measure_travel_short", xy, "ADXL_MEASURE_TRAVEL AXIS=X\n", [
+            check_clean,
+            expect("Travel: 30.0",
+                   "Warning: that's much less than the configured 300.0 mm"),
+        ], env={"ADXL_FAKE_WALL": "x<0.5,x>30"}),
+        Case("measure_travel_validation", xy,
+             "ADXL_MEASURE_TRAVEL AXIS=Z\n"
+             "ADXL_MEASURE_TRAVEL AXIS=X SPEED=1000\n"
+             "ADXL_MEASURE_TRAVEL AXIS=X COUNT=6\n", [
+                 expect("ADXL_MEASURE_TRAVEL: AXIS must be X or Y",
+                        "Error on 'ADXL_MEASURE_TRAVEL AXIS=X SPEED=1000':"
+                        " SPEED must have maximum of 300.0",
+                        "COUNT must have maximum of 5"),
+                 expect_not("arming x"),
+             ]),
         Case("z_probe", zp,
              "ADXL_PROBE_INSPECT\nG28\nPROBE\nG1 Z5\nPROBE_ACCURACY SAMPLES=2\n", [
                  check_clean,

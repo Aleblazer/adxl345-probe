@@ -36,6 +36,8 @@ master is an unfinished refactor that doesn't load. This fork starts from
 - `ADXL_TAP_CALIBRATE` measures travel vibration and the end-stop hit from
   several start points along the axis, and recommends `tap_axes`,
   `tap_thresh` and `tap_dur`.
+- `ADXL_MEASURE_TRAVEL` homes an axis, drives to its far end with tap
+  detection armed, and reports how far the axis really travels.
 - The installer fails loudly when something goes wrong, keeps Klipper's git
   status clean for Moonraker, and won't restart Klipper during a print.
 - A batch-mode test suite runs the plugin against a real Klipper checkout,
@@ -332,6 +334,26 @@ turning the motors on lets each one snap to its nearest full step. The
 analysis allows 0.5 mm either side of the end. To push less hard on a
 miss, lower the motor current in `activate_gcode` (with
 `SET_TMC_CURRENT`); homing then uses it too.
+
+`ADXL_MEASURE_TRAVEL AXIS=X|Y [SPEED=] [COUNT=1]` measures how far an
+axis really travels. **It moves the printer.** It runs `G28` for the axis
+(so your `homing_override`, if any, is used), then drives toward the
+opposite end at `SPEED` (default: the axis's `homing_speed`) with tap
+detection armed, the same way a homing move is, and stops at the hit. It
+backs 10 mm away and reports where the far end is, how much less than
+`position_min`/`position_max` allows that is, and a limit to set 2 mm
+inside the hit. The trigger lands a few milliseconds after first contact,
+and the same happens when homing, so at typical homing speeds the
+measured travel can read up to about 1 mm long; the 2 mm covers that.
+`COUNT` (up to 5) repeats the measurement and reports how closely the
+runs agree.
+
+The far move never goes past the configured limit. If nothing is hit
+before it, the axis is reported as travelling at least that far; to
+measure further, raise the limit for the test. If the far end is a softer
+stop than the homing end and the hit doesn't reach `tap_thresh`, the
+toolhead pushes into it until the configured limit, as a missed home
+would, so keep a hand on the emergency stop the first time.
 
 `printer["adxl345_probe"]` reports `tap_thresh`, `tap_dur` and
 `gravity_axis`, plus `x`/`y`/`z` sub-objects for the enabled axes (with

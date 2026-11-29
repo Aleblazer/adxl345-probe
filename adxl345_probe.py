@@ -67,6 +67,19 @@ CAL_MIN_DISTANCE = 20.0
 CAL_REC_FACTOR = 1.75  # recommend at most this times the travel limit
 CAL_NARROW_RATIO = 1.5
 
+# ADXL_MEASURE_TRAVEL
+TRAVEL_MAX_COUNT = 5
+TRAVEL_BACKOFF = 10.0  # mm to back away from the far end after the hit
+TRAVEL_BACKOFF_SPEED = 50.0
+# A hit closer than this to the configured limit counts as no hit: the move
+# simply ran out
+TRAVEL_LIMIT_TOLERANCE = 0.5
+TRAVEL_MIN_MOVE = 1.0  # a hit sooner than this is a false trigger
+# Suggest limits this far inside the hit: the trigger lands a little past
+# first contact
+TRAVEL_MARGIN = 2.0
+TRAVEL_SHORT_RATIO = 0.5  # warn if the hit is this far short of the limit
+
 
 def _reg_value(value, scale):
     return max(1, min(255, int(round(value / scale))))
@@ -483,6 +496,10 @@ class ADXL345Probe:
             "ADXL_TAP_CALIBRATE", self.cmd_ADXL_TAP_CALIBRATE,
             desc=self.cmd_ADXL_TAP_CALIBRATE_help,
         )
+        self.gcode.register_command(
+            "ADXL_MEASURE_TRAVEL", self.cmd_ADXL_MEASURE_TRAVEL,
+            desc=self.cmd_ADXL_MEASURE_TRAVEL_help,
+        )
         self._cal = None
         self.endstops = {}
         if self.enable_x_homing:
@@ -863,32 +880,151 @@ class ADXL345Probe:
                     " SET_ACCEL_PROBE AXIS=%s TAP_THRESH=..." % endstop.axis.upper())
         gcmd.respond_info(msg)
 
+    cmd_ADXL_MEASURE_TRAVEL_help = (
+        "Home X or Y, then drive to its far end with tap detection armed and"
+        " report how far the axis really travels"
+        " AXIS=X|Y [SPEED=<homing_speed>] [COUNT=1]"
+    )
+
+    def cmd_ADXL_MEASURE_TRAVEL(self, gcmd):
+        axis, endstop, rail, index = self._xy_rail(gcmd)
+        self._check_not_printing(gcmd)
+        toolhead = self.printer.lookup_object("toolhead")
+        hinfo = rail.get_homing_info()
+        pos_min, pos_max = rail.get_range()
+        max_velocity = toolhead.get_max_velocity()[0]
+        speed = gcmd.get_float("SPEED", min(hinfo.speed, max_velocity),
+                               minval=5.0, maxval=max_velocity)
+        count = gcmd.get_int("COUNT", 1, minval=1, maxval=TRAVEL_MAX_COUNT)
+        name = axis.upper()
+        home = hinfo.position_endstop
+        # The far end is the configured limit opposite the end stop. The
+        # move stops there if nothing is hit first, so nothing past the
+        # configured limits is ever tried.
+        if hinfo.positive_dir:
+            far, far_end, limit_name, away = pos_min, "minimum", "position_min", -1.0
+        else:
+            far, far_end, limit_name, away = pos_max, "maximum", "position_max", 1.0
+        homing = self.printer.lookup_object("homing")
+        hits = []
+        for _ in range(count):
+            self.gcode.run_script_from_command("G28 %s" % (name,))
+            start = toolhead.get_position()
+            target = list(start)
+            target[index] = far
+            trig = homing.manual_home(
+                toolhead, [(endstop, "adxl_probe_" + axis)], target, speed,
+                probe_pos=True, triggered=True, check_triggered=False)
+            hit = trig[index]
+            if abs(hit - far) < TRAVEL_LIMIT_TOLERANCE:
+                hits.append(None)
+                break
+            if abs(hit - start[index]) < TRAVEL_MIN_MOVE:
+                raise gcmd.error(
+                    "%s: tap triggered at the start of the move to the %s"
+                    " end; tap_thresh_%s may be too sensitive for the start"
+                    " of a move" % (gcmd.get_command(), far_end, axis))
+            hits.append(hit)
+            # Back away from the far end
+            pos = toolhead.get_position()
+            back = list(pos)
+            back[index] = pos[index] - away * min(TRAVEL_BACKOFF,
+                                                  abs(pos[index] - home))
+            toolhead.manual_move(back, TRAVEL_BACKOFF_SPEED)
+        toolhead.wait_moves()
+        gcmd.respond_info(self._travel_report(
+            name, rail, speed, home, far, far_end, limit_name, away, hits))
+
+    def _travel_report(self, name, rail, speed, home, far, far_end,
+                       limit_name, away, hits):
+        lines = ["ADXL_MEASURE_TRAVEL %s: homed to %.3f (position_endstop),"
+                 " then moved toward the %s end at %.0f mm/s"
+                 % (name, home, far_end, speed)]
+        for i, hit in enumerate(hits):
+            if hit is None:
+                lines.append("  run %d: no hit before %s %.3f"
+                             % (i + 1, limit_name, far))
+            else:
+                lines.append("  run %d: hit at %.3f, %.2f mm from the end"
+                             " stop" % (i + 1, hit, abs(hit - home)))
+        configured = abs(far - home)
+        found = [h for h in hits if h is not None]
+        if not found:
+            lines.append(
+                "No hit before %s: %s travels at least %.1f mm. Nothing past"
+                " [%s] %s was tried; to measure further, raise it for the"
+                " test." % (limit_name, name, configured, rail.get_name(),
+                            limit_name))
+            return "\n".join(lines)
+        # The shortest run is the safe one to set a limit from
+        nearest = min(found, key=lambda h: abs(h - home))
+        travel = abs(nearest - home)
+        if len(found) > 1:
+            spread = max(found) - min(found)
+            lines.append("Travel: %.2f mm (runs agree within %.2f mm)"
+                         % (travel, spread))
+            if spread > TRAVEL_MARGIN:
+                lines.append(
+                    "Warning: runs disagree by %.1f mm; one may have stopped"
+                    " early on travel vibration, not the end." % (spread,))
+        else:
+            lines.append("Travel: %.2f mm" % (travel,))
+        if travel < TRAVEL_SHORT_RATIO * configured:
+            lines.append(
+                "Warning: that's much less than the configured %.1f mm. If"
+                " the axis really goes further, the tap fired early on"
+                " travel vibration; check with COUNT=3." % (configured,))
+        lines.append(
+            "[%s] %s %.3f allows %.1f mm, %.1f mm more than the axis travels."
+            % (rail.get_name(), limit_name, far, configured,
+               configured - travel))
+        lines.append(
+            "Suggested: %s: %.1f (%.0f mm inside the hit, because the trigger"
+            " lands slightly past first contact)"
+            % (limit_name, nearest - away * TRAVEL_MARGIN, TRAVEL_MARGIN))
+        return "\n".join(lines)
+
     cmd_ADXL_TAP_CALIBRATE_help = (
         "Measure travel vibration and the end-stop hit for X or Y homing,"
         " and recommend tap settings AXIS=X|Y [SPEED=<homing_speed>]"
         " [TRAVEL=<axis length>] [DISTANCE=] [OVERSHOOT=1] [COUNT=]"
     )
 
-    def cmd_ADXL_TAP_CALIBRATE(self, gcmd):
+    def _xy_rail(self, gcmd):
+        # AXIS=X|Y, checked to home on this probe: (axis, endstop, rail,
+        # index into toolhead coordinates)
+        cmd = gcmd.get_command()
         axis = gcmd.get("AXIS").strip().lower()
         if axis not in ("x", "y"):
-            raise gcmd.error("ADXL_TAP_CALIBRATE: AXIS must be X or Y")
+            raise gcmd.error("%s: AXIS must be X or Y" % (cmd,))
         endstop = self._lookup_axis(gcmd, axis)
-        toolhead = self.printer.lookup_object("toolhead")
-        kin = toolhead.get_kinematics()
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
         rails = getattr(kin, "rails", None)
         index = "xy".index(axis)
         if not rails or len(rails) <= index:
-            raise gcmd.error(
-                "ADXL_TAP_CALIBRATE: these kinematics have no %s rail"
-                % (axis.upper(),))
+            raise gcmd.error("%s: these kinematics have no %s rail"
+                             % (cmd, axis.upper()))
         rail = rails[index]
         stepper_names = [s.get_name() for s in endstop.get_steppers()]
         if rail.get_name() not in stepper_names:
             raise gcmd.error(
-                "ADXL_TAP_CALIBRATE: [%s] doesn't home on this probe; set"
+                "%s: [%s] doesn't home on this probe; set"
                 " endstop_pin: adxl_probe_%s:virtual_endstop"
-                % (rail.get_name(), axis))
+                % (cmd, rail.get_name(), axis))
+        return axis, endstop, rail, index
+
+    def _check_not_printing(self, gcmd):
+        print_stats = self.printer.lookup_object("print_stats", None)
+        if print_stats is not None:
+            state = print_stats.get_status(
+                self.printer.get_reactor().monotonic())["state"]
+            if state in ("printing", "paused"):
+                raise gcmd.error("%s: not while %s"
+                                 % (gcmd.get_command(), state))
+
+    def cmd_ADXL_TAP_CALIBRATE(self, gcmd):
+        axis, endstop, rail, index = self._xy_rail(gcmd)
+        toolhead = self.printer.lookup_object("toolhead")
         hinfo = rail.get_homing_info()
         pos_min, pos_max = rail.get_range()
         sign = 1.0 if hinfo.positive_dir else -1.0
@@ -922,12 +1058,7 @@ class ADXL345Probe:
         else:
             distances = [distance]
             count = gcmd.get_int("COUNT", 3, minval=1, maxval=CAL_MAX_COUNT)
-        print_stats = self.printer.lookup_object("print_stats", None)
-        if print_stats is not None:
-            state = print_stats.get_status(
-                self.printer.get_reactor().monotonic())["state"]
-            if state in ("printing", "paused"):
-                raise gcmd.error("ADXL_TAP_CALIBRATE: not while %s" % (state,))
+        self._check_not_printing(gcmd)
         # ACCEPT/ABORT are shared with Klipper's manual probe and bed screw
         # helpers, so only one of them can be waiting at a time
         try:
