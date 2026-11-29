@@ -321,40 +321,76 @@ tested printer, a Y home from about 0.5 mm cleared its threshold by only
 1.3×.
 
 The override below fixes that. Before each `G28 X` / `G28 Y`, it makes
-sure the toolhead starts at least 10 mm from that end:
+sure the toolhead starts at least `backoff` mm from that end stop:
 
-- if the axis is homed and closer than 10 mm, it moves out to 10 mm first;
+- if the axis is homed and closer than that, it moves out first;
 - if the axis is homed and further away, it doesn't move first;
 - if the axis isn't homed, its position is unknown, so it marks the axis
-  as being at its end stop and moves 10 mm away blind.
+  as being at its end stop and moves `backoff` mm away blind.
 
-After homing it backs off 10 mm, so the next axis doesn't start against the
-frame. It also honours `G28 X` and `G28 Y` on their own, and only homes Z
-on a plain `G28` or `G28 Z`.
+After homing it backs off again, so the next axis doesn't start against
+the frame. It honours `G28 X` and `G28 Y` on their own, and only homes Z on
+a plain `G28` or `G28 Z`.
+
+### What to change for your printer
+
+Only these four values, at the top of the `gcode:` block:
+
+| Value | What it is | How to pick it |
+| --- | --- | --- |
+| `cx`, `cy` | Where the nozzle goes before `G28 Z` | The bed centre in printer coordinates. Bed origin at its front-left corner: half the bed size, e.g. 117.5 × 117.5 for a 235 mm bed, 150 × 150 for 300 mm, 175 × 175 for 350 mm, 150 × 100 for 300 × 200 mm. If the Z probe isn't under the nozzle, subtract its `x_offset` / `y_offset`, so the probe lands on the centre. |
+| `backoff` | Distance from the end stop to start homing from, and to back off to after | At least `homing_speed² / (2 × homing accel) + 2`, and 10 is a good minimum. At a homing accel of 1500 mm/s²: 10 up to 150 mm/s, 16 at 200 mm/s, 23 at 250 mm/s. |
+| `z_hop` | How far the bed drops before X and Y home | Enough to clear clips or a probe. 5 mm is usual. |
+
+Everything else is read from your config:
+
+| Comes from your config | Where |
+| --- | --- |
+| Which end each axis homes to | `homing_positive_dir`, which Klipper works out from `position_endstop` if you don't set it |
+| Where each end stop is | `position_endstop` in `[stepper_x]` / `[stepper_y]` |
+
+So printers of any size, homing to either end, use the same override.
+Make sure `position_endstop`, `position_min` and `position_max` are right
+(`ADXL_MEASURE_TRAVEL` checks the far ends).
+
+The moves use fixed speeds: 50 mm/s (`F3000`) for the run-up and
+back-off, and 200 mm/s (`F12000`) to the bed centre. Klipper caps both at
+your `max_velocity`.
+
+### The override
 
 It needs `SET_KINEMATIC_POSITION`, which Klipper only provides with
 `[force_move]` enabled:
 
 ```ini
 [force_move]
-enable_force_move: True
+enable_force_move: True     # SET_KINEMATIC_POSITION for the homing override
 
 [homing_override]
 axes: xyz
 gcode:
-    {% set cx = 175 %}          # bed centre X, set yours
-    {% set cy = 175 %}          # bed centre Y, set yours
-    {% set backoff = 10 %}      # back-off after homing, and the minimum
-                                # run-up before it (full speed up to
-                                # ~170 mm/s at the 1500 homing accel)
+    # ---- Set these for your printer ------------------------------------
+    {% set cx = 175 %}          # X to home Z at: bed centre (see README)
+    {% set cy = 175 %}          # Y to home Z at: bed centre (see README)
+    {% set backoff = 10 %}      # mm: back-off after homing, and the minimum
+                                # run-up before it. At least
+                                # homing_speed^2 / (2 * homing accel) + 2
+    {% set z_hop = 5 %}         # mm the bed drops before XY homes
+    # ---- Nothing below needs changing ----------------------------------
+    # Which end each axis homes to, and where its end stop is, come from
+    # [stepper_x] / [stepper_y].
+    {% set sx = printer.configfile.settings.stepper_x %}
+    {% set sy = printer.configfile.settings.stepper_y %}
+    {% set x_away = -1 if sx.homing_positive_dir else 1 %}
+    {% set y_away = -1 if sy.homing_positive_dir else 1 %}
+    {% set x_start = sx.position_endstop + x_away * backoff %}
+    {% set y_start = sy.position_endstop + y_away * backoff %}
     {% set home_all = 'X' not in params and 'Y' not in params and 'Z' not in params %}
     {% set do_x = home_all or 'X' in params %}
     {% set do_y = home_all or 'Y' in params %}
     {% set do_z = home_all or 'Z' in params %}
     {% set homed = printer.toolhead.homed_axes %}
     {% set pos = printer.toolhead.position %}
-    {% set x_end = printer.configfile.settings.stepper_x.position_endstop %}
-    {% set y_end = printer.configfile.settings.stepper_y.position_endstop %}
 
     {% if do_z and not do_x and not do_y and ('x' not in homed or 'y' not in homed) %}
       { action_raise_error("Home X and Y before Z") }
@@ -366,66 +402,62 @@ gcode:
         SET_KINEMATIC_POSITION Z=0 SET_HOMED=Z
       {% endif %}
       G90
-      G0 Z5 F600
+      G0 Z{z_hop} F600
     {% endif %}
 
     {% if do_x %}
-      # Run-up: start at least {backoff} mm from the X end, so the head hits
-      # it at homing speed even if it was parked or pushed against it.
-      # X homes to min, so away is +X.
+      # Run-up: start at least backoff mm from the X end stop, so the head
+      # hits it at homing speed even if it was parked or pushed against it
       {% if 'x' in homed %}
-        {% if pos.x < x_end + backoff %}
+        {% if (pos.x - x_start) * x_away < 0 %}
           G90
-          G0 X{x_end + backoff} F3000
+          G0 X{x_start} F3000
         {% endif %}
       {% else %}
-        SET_KINEMATIC_POSITION X={x_end} SET_HOMED=X
+        # Position unknown: assume it's at the end stop and move away blind
+        SET_KINEMATIC_POSITION X={sx.position_endstop} SET_HOMED=X
         G91
-        G0 X{backoff} F3000
+        G0 X{x_away * backoff} F3000
         G90
       {% endif %}
       G28 X
       G91
-      G0 X{backoff} F3000
+      G0 X{x_away * backoff} F3000
       G90
     {% endif %}
 
     {% if do_y %}
-      # Same for Y, which homes to max, so away is -Y
+      # Same for Y
       {% if 'y' in homed %}
-        {% if pos.y > y_end - backoff %}
+        {% if (pos.y - y_start) * y_away < 0 %}
           G90
-          G0 Y{y_end - backoff} F3000
+          G0 Y{y_start} F3000
         {% endif %}
       {% else %}
-        SET_KINEMATIC_POSITION Y={y_end} SET_HOMED=Y
+        SET_KINEMATIC_POSITION Y={sy.position_endstop} SET_HOMED=Y
         G91
-        G0 Y-{backoff} F3000
+        G0 Y{y_away * backoff} F3000
         G90
       {% endif %}
       G28 Y
       G91
-      G0 Y-{backoff} F3000
+      G0 Y{y_away * backoff} F3000
       G90
     {% endif %}
 
     {% if do_z %}
+      G90
       G0 X{cx} Y{cy} F12000
       G28 Z
-      G0 Z5 F600
+      G0 Z{z_hop} F600
     {% endif %}
 ```
 
-**Adapt it to your printer before use.** It assumes X homes to its minimum
-and Y to its maximum. If yours differ, flip the signs and comparisons in
-that axis's block. Set `cx`/`cy` to your bed centre. If your homing speed
-is above about 170 mm/s, raise `backoff` to at least
-`homing_speed² / (2 × homing accel)` plus a few mm.
-
-On the tested printer, this override was checked from three starts: from
-a toolhead pushed against both ends with the motors off, from homed and
+On the tested printer, the run-up was checked from three starts: from a
+toolhead pushed against both ends with the motors off, from homed and
 parked 2 mm from the ends, and from mid-bed. In every case both axes hit
-at full speed, X at about 4× its threshold and Y at about 6.5×.
+at full speed, X at about 4× its threshold and Y at about 6.5×. The
+simulated printer also checks it with X and Y homing to the opposite ends.
 
 See [Known limitations](#known-limitations) for what the blind back-off
 can't handle.
@@ -624,8 +656,8 @@ every home. The tested printer uses 150 mm/s.
   starts pressed against the end it homes to can't trigger. The
   [homing override](#homing-override) moves it away first.
 - **The blind back-off can hit the opposite end.** With an axis unhomed,
-  the override moves 10 mm away from the homing end without knowing where
-  the toolhead is. If it is already within 10 mm of the *other* end, it
+  the override moves `backoff` mm away from the homing end without knowing
+  where the toolhead is. If it is already that close to the *other* end, it
   pushes into that end for a fraction of a second (at 50 mm/s), then homes
   normally. On CoreXY, a stall while moving one axis can also shift the
   other axis slightly, and the Y back-off runs after X is already homed.
