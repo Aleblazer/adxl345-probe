@@ -130,8 +130,11 @@ the accelerometer sees. Stand by the emergency stop.
 2. Pick the speed. By default it's the axis's `homing_speed`. For a first
    try at a fast homing speed, start lower (for example `SPEED=50`) and
    go up in steps once each works. A miss at speed hits harder.
-3. Run `ADXL_TAP_CALIBRATE AXIS=X`. The motors turn off, and it lists the
-   start points it will use: 10, 30, 50, 70 and 90% of the travel.
+3. Run `ADXL_TAP_CALIBRATE AXIS=X COUNT=3`. The motors turn off, and it
+   lists the start points it will use: 10, 30, 50, 70 and 90% of the
+   travel, three times each. A single pass (`COUNT=1`) is quicker but can
+   miss the worst travel vibration and recommend a threshold too close to
+   it.
 4. Push the toolhead by hand firmly against the X end stop (the end
    `G28 X` homes to). Check the nozzle is clear of the bed. Let go, and
    don't move anything else before the next step.
@@ -258,13 +261,33 @@ gcode:
     {% endfor %}
 ```
 
-## Phase 5: full G28
+## Phase 5: run-up and travel
 
-Restore your normal `[homing_override]` and homing speed, set `debug:
-False`, and restart. Run a full `G28` ten times in a row. Each must home X,
-then Y, then Z on the Z probe, with no false triggers and no errors.
+Install the run-up `[homing_override]` from the README (adapted to your
+printer), with `[force_move]` enabled, and restart. Then:
 
-## Phase 6: the accelerometer still works
+1. **From against the ends:** `M84`, push the toolhead by hand into the
+   corner where X and Y home, then `G28 X` and `G28 Y`. Each axis must
+   first move 10 mm away, then home normally.
+2. **Parked near the ends:** home X and Y, move to within 2 mm of both
+   end stops, then `G28 X` and `G28 Y`. Each axis must move out to 10 mm
+   first.
+3. **From mid-bed:** move to the bed centre, then `G28 X` and `G28 Y`. No
+   extra move first.
+4. **Travel:** `ADXL_MEASURE_TRAVEL AXIS=X COUNT=3` and the same for Y.
+   Check that `position_min`/`position_max` stay at least the suggested
+   2 mm inside each far-end hit.
+
+With `log_homing_data: True`, every home in steps 1 to 3 should hit as hard
+as a normal home. `scripts/homing_log_peaks.py` shows the hit per CSV.
+
+## Phase 6: full G28
+
+Restore your normal homing speed, set `debug: False`, and restart. Run a
+full `G28` ten times in a row. Each must home X, then Y, then Z on the Z
+probe, with no false triggers and no errors.
+
+## Phase 7: the accelerometer still works
 
 1. `ACCELEROMETER_QUERY` returns readings.
 2. After a homing cycle, `SHAPER_CALIBRATE` runs normally. This moves the
@@ -277,7 +300,8 @@ then Y, then Z on the Z probe, with no false triggers and no errors.
 
 If you'd rather keep your override in place during phase 2, gate each axis
 on the parameters. Keep your own moves and distances. This only shows the
-pattern:
+pattern; the README's [homing override](README.md#homing-override) does
+the same and adds the run-up from phase 5:
 
 ```ini
 [homing_override]

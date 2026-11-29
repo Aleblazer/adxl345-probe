@@ -1,6 +1,6 @@
 # Changelog
 
-## klipper-mainline (2026-11-27)
+## klipper-mainline (2026-11-28)
 
 Forked from LynxCrew/adxl345-probe at `8b5cbf5`, the last single-file
 version with X/Y homing. Upstream master (`de4774a`) is an unfinished
@@ -10,7 +10,11 @@ Tested in batch mode (`tests/run_tests.py`) against Klipper `7558e8c2`
 (v0.14.0-1, 2026-11-24). Moonraker `update_manager` options were checked
 against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
 
-**Not yet verified on hardware.** Follow TESTING.md.
+**Beta.** X/Y homing has been tested on one printer: an LDO Nitehawk36
+V1.2 on a ZeroG Mercury 1.1 CoreXY, with a Cartographer for Z, homing at
+100, 150 and 250 mm/s. Z probing, a second homing touch, other toolboards
+and other kinematics have only been tested in batch mode. Follow
+TESTING.md.
 
 ### Fixed
 
@@ -52,6 +56,10 @@ against Moonraker v0.11.0 (`b559b9a`). Requires Klipper v0.14.0 or newer.
   vertical shake crossed a 12000 threshold. X/Y homing now leaves the
   gravity axis out of tap detection (found at startup), and warns if it
   is included explicitly.
+- The resting reading at startup could combine the two bytes of one axis
+  from different samples, so a 1 g axis read anywhere from 6,900 to
+  13,900 mm/s². The data registers are now read in one burst, as the
+  datasheet asks.
 
 ### Added
 
